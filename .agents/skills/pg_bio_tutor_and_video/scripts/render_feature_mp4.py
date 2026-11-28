@@ -520,44 +520,131 @@ STAGE_BOX = (140, 152, W - 140, 882)
 
 def draw_scene_concept_spotlight(
     draw: ImageDraw.ImageDraw,
-    beat_text: str,
+    act_idx: int,
+    visual_mode: str,
     focus_title: str,
+    focus_items: List[str],
     focus_metric: str,
     sub_phase: float,
     t: float,
     accent: Tuple[int, int, int],
 ) -> None:
     """
-    Scene Primitive 1: Full-stage typography & single-question spotlight.
-    Hides all clutter so the viewer focuses 100% on the core question or paradox being asked.
+    Scene Primitive 1: Centered Visual Diagram & Progressive Checklist Spotlight.
+    NEVER repeats the subtitle (`beat_text`) in the center!
+    Instead, pairs a centered non-repeating visual motion diagram on the left/top with
+    a plain-English progressive checklist on the right/bottom (future items stay hidden).
     """
     x1, y1, x2, y2 = STAGE_BOX
     cx = (x1 + x2) // 2
     draw.rounded_rectangle([x1, y1, x2, y2], radius=24, fill=PANEL_BG, outline=accent, width=3)
 
-    # Top pill
-    pill = "FOCUSED CONCEPT SPOTLIGHT"
-    pw = text_width(draw, pill, FONT_SM) + 40
-    draw.rounded_rectangle([cx - pw // 2, y1 + 42, cx + pw // 2, y1 + 88], radius=22, fill=PANEL_HIGHLIGHT, outline=accent, width=2)
-    draw.text((cx - pw // 2 + 20, y1 + 54), pill, fill=accent, font=FONT_SM)
+    # Top Title Banner (Plain English, zero jargon overload)
+    draw_fitted_line(draw, focus_title, cx, y1 + 32, 1460, (255, 255, 255), (FONT_H1, FONT_H2, FONT_H3), center_x=True)
+    line_half = int(520 * min(1.0, 0.30 + sub_phase * 0.70))
+    draw.line([(cx - line_half, y1 + 88), (cx + line_half, y1 + 88)], fill=accent, width=3)
 
-    # Main Question / Concept Title (large & spacious)
-    y_after = draw_wrapped_centered(draw, focus_title, cx, y1 + 135, 1320, FONT_HERO, (255, 255, 255), line_h=56, max_lines=2)
+    # Left Centered Visual Widget (Non-repeating ease-out motion graphic: 530 px wide)
+    vx1, vy1, vx2, vy2 = x1 + 52, y1 + 116, x1 + 650, y2 - 116
+    vcx, vcy = (vx1 + vx2) // 2, (vy1 + vy2) // 2
+    draw.rounded_rectangle([vx1, vy1, vx2, vy2], radius=18, fill=PANEL_DARK, outline=accent, width=2)
 
-    # Animated divider line that grows with sub_phase
-    line_half = int(480 * min(1.0, 0.25 + sub_phase * 0.85))
-    draw.line([(cx - line_half, y_after + 24), (cx + line_half, y_after + 24)], fill=accent, width=4)
+    ease = 1.0 - (1.0 - min(1.0, sub_phase * 1.15)) ** 3  # Smooth non-repeating ease-out curve
 
-    # Spoken thought card in center
-    card_w = 1280
-    draw.rounded_rectangle([cx - card_w // 2, y_after + 58, cx + card_w // 2, y_after + 250], radius=18, fill=PANEL_DARK, outline=PRIMARY_BLUE, width=2)
-    draw_wrapped_centered(draw, f"“{beat_text}”", cx, y_after + 98, 1180, FONT_H1, TEXT_MAIN, line_h=48, max_lines=3)
+    if act_idx == 0:
+        # Act I Visual: Conserved 3D Pocket Lock vs Mutated Outer Shell
+        draw_fitted_line(draw, "VISUALIZING THE PARADOX", vcx, vy1 + 22, 520, LIGHT_BLUE, (FONT_H3, FONT_BODY), center_x=True)
+        # Outer shell ring expanding smoothly once
+        r_outer = int(115 + 22 * ease)
+        draw.ellipse([vcx - r_outer, vcy - r_outer + 10, vcx + r_outer, vcy + r_outer + 10], outline=ORANGE, width=4)
+        # Inner conserved pocket triangle locking in
+        r_inner = int(68 - 14 * ease)
+        pts_tri = [
+            (vcx, vcy - r_inner + 10),
+            (vcx - int(r_inner * 0.86), vcy + int(r_inner * 0.5) + 10),
+            (vcx + int(r_inner * 0.86), vcy + int(r_inner * 0.5) + 10),
+        ]
+        draw.polygon(pts_tri, fill=(8, 72, 54), outline=EMERALD)
+        for px_t, py_t in pts_tri:
+            draw.ellipse([px_t - 9, py_t - 9, px_t + 9, py_t + 9], fill=EMERALD, outline=(255, 255, 255), width=2)
+        draw_fitted_line(draw, "Outer Shell Changes • Core Stays Locked!", vcx, vy2 - 46, 530, EMERALD, (FONT_BODY, FONT_SM), center_x=True)
 
-    # Bottom single key metric pill
+    elif act_idx == 1:
+        # Act II Visual: Signal vs Noise Balance Scale (Why Whole-Chain Averages Fail)
+        draw_fitted_line(draw, "SIGNAL vs. BACKGROUND NOISE", vcx, vy1 + 22, 520, ACCENT_PINK, (FONT_H3, FONT_BODY), center_x=True)
+        bx0 = vx1 + 44
+        bw_full = (vx2 - vx1) - 88
+        # Signal bar (10 residues bound pocket)
+        draw.text((bx0, vy1 + 96), "True Active Site (Small Local Region):", fill=EMERALD, font=FONT_SM)
+        draw.rounded_rectangle([bx0, vy1 + 132, bx0 + int(bw_full * 0.24), vy1 + 174], radius=8, fill=EMERALD)
+        draw.text((bx0 + int(bw_full * 0.24) + 14, vy1 + 140), "Sharp 0.45 Å Lock", fill=EMERALD, font=FONT_SM)
+        # Noise bar growing once across ease
+        draw.text((bx0, vy1 + 218), "Unbound Flexible Tail / Background:", fill=ACCENT_PINK, font=FONT_SM)
+        noise_w = max(36, int(bw_full * 0.86 * ease))
+        draw.rounded_rectangle([bx0, vy1 + 254, bx0 + noise_w, vy1 + 296], radius=8, fill=ACCENT_PINK)
+        draw.rounded_rectangle([bx0, vy1 + 336, vx2 - 44, vy2 - 32], radius=12, fill=PANEL_HIGHLIGHT, outline=ACCENT_PINK, width=2)
+        draw_fitted_line(draw, "Averaging Both Together Hides the Signal!", vcx, vy1 + 368, 480, (255, 255, 255), (FONT_BODY, FONT_SM), center_x=True)
+
+    else:
+        # Act V Visual: 3-Stage Discovery Pipeline Funnel (2.34M Proteins -> Verified Match)
+        draw_fitted_line(draw, "FROM 2.34M PROTEINS TO 3D PROOF", vcx, vy1 + 22, 520, EMERALD, (FONT_H3, FONT_BODY), center_x=True)
+        stages = [
+            ("1. 2.34M Dark-Proteome Sequences", 0.92, PRIMARY_BLUE),
+            ("2. Fast Pocket & Sketch Filter", 0.56, AMBER),
+            ("3. Sub-Angstrom 3D Pocket Match!", 0.32, EMERALD),
+        ]
+        n_st = min(len(stages), 1 + int(sub_phase * len(stages)))
+        sy_f = vy1 + 96
+        for s_lbl, w_frac, s_col in stages[:n_st]:
+            fw = int(((vx2 - vx1) - 72) * w_frac)
+            fx1 = vcx - fw // 2
+            draw.rounded_rectangle([fx1, sy_f, fx1 + fw, sy_f + 82], radius=14, fill=PANEL_HIGHLIGHT, outline=s_col, width=3)
+            draw_fitted_line(draw, s_lbl, vcx, sy_f + 26, fw - 24, (255, 255, 255), (FONT_BODY, FONT_SM), center_x=True)
+            sy_f += 112
+
+    # Right Progressive Plain-English Checklist (Future steps stay hidden until reached!)
+    rx1, ry1, rx2, ry2 = x1 + 684, y1 + 116, x2 - 52, y2 - 116
+    n_items = max(1, len(focus_items))
+    active_idx = min(n_items - 1, int(sub_phase * n_items))
+    cy_card = ry1
+    for idx_i, item_txt in enumerate(focus_items):
+        if idx_i > active_idx:
+            continue  # Never show future unrevealed checklist items!
+        is_cur = idx_i == active_idx
+        ch = 152 if is_cur else 118
+        c_col = accent if is_cur else EMERALD
+        draw.rounded_rectangle(
+            [rx1, cy_card, rx2, cy_card + ch],
+            radius=16,
+            fill=PANEL_HIGHLIGHT if is_cur else PANEL_DARK,
+            outline=c_col,
+            width=3 if is_cur else 2,
+        )
+        # Checkbox badge
+        bx_c, by_c = rx1 + 26, cy_card + 26
+        draw.rounded_rectangle([bx_c, by_c, bx_c + 42, by_c + 42], radius=10, fill=(8, 68, 52) if not is_cur else PANEL_BG, outline=c_col, width=2)
+        badge_mark = "->" if is_cur else "OK"
+        draw.text((bx_c + 7, by_c + 9), badge_mark, fill=c_col, font=FONT_XS)
+
+        clean_txt = item_txt.lstrip("• ").strip()
+        draw_wrapped_box(
+            draw,
+            clean_txt,
+            bx_c + 60,
+            cy_card + 22,
+            (rx2 - rx1) - 108,
+            FONT_H3 if is_cur else FONT_BODY,
+            (255, 255, 255) if is_cur else TEXT_MAIN,
+            line_h=34 if is_cur else 30,
+            max_lines=3,
+        )
+        cy_card += ch + 18
+
+    # Bottom single key result bar
     if focus_metric:
-        mw = min(1320, text_width(draw, focus_metric, FONT_H3) + 64)
-        draw.rounded_rectangle([cx - mw // 2, y2 - 115, cx + mw // 2, y2 - 45], radius=16, fill=(8, 48, 38), outline=EMERALD, width=2)
-        draw_fitted_line(draw, focus_metric, cx, y2 - 93, mw - 40, EMERALD, (FONT_H3, FONT_BODY, FONT_SM), center_x=True)
+        mw = min(1480, text_width(draw, focus_metric, FONT_H3) + 64)
+        draw.rounded_rectangle([cx - mw // 2, y2 - 86, cx + mw // 2, y2 - 26], radius=14, fill=(8, 48, 38), outline=EMERALD, width=2)
+        draw_fitted_line(draw, focus_metric, cx, y2 - 68, mw - 40, EMERALD, (FONT_H3, FONT_BODY, FONT_SM), center_x=True)
 
 
 def draw_scene_matrix_heatmap_zoom(
@@ -813,44 +900,44 @@ def draw_scene_equation_derivation(
     draw.rounded_rectangle([x1, y1, x2, y2], radius=24, fill=PANEL_BG, outline=SECONDARY_PURPLE, width=3)
 
     if visual_mode == "ipsae_minipae":
-        title = "HOW DUNBRACK'S CONTACT-ONLY d0(N_i) ELIMINATES IDR TAIL DILUTION"
-        eq_main = "ipSAE(A -> B)  =  max_i [  (1 / N_i) * SUM_{j in C_i}  1 / (1 + (PAE_ij / d0(N_i))^2)  ]"
+        title = "HOW CONTACT-ONLY SCORING RESCUES FLEXIBLE LINKERS & BREATHING POCKETS"
+        eq_main = "Score Only What Touches (< 10 Å)   +   Require 5 Consecutive Matches in a Row"
         terms = [
-            ("Term 1: Contact Filter C_i = { j : PAE_ij < 10.0 Å }", "Discards the 70-residue disordered tail (28.5 Å) before averaging!", EMERALD),
-            ("Term 2: Contact-Only Scale d0(N_i) = max(1.0, 1.24 * cbrt(N_i - 15) - 1.8)", "Depends ONLY on contacting count N_i = 10 — invariant to partner length L_B!", LIGHT_BLUE),
-            ("Term 3: 5x5 Contiguous MiniPAE = min_{u,v} mean_{k=0..4}(PAE_{u+k, v+k})", "Requires 5 consecutive diagonal contacts < 12 Å (0.475 Å vs 25.08 Å decoy).", AMBER),
+            ("Step 1: Ignore the Floppy Unbound Tail", "Only score residues within 10 Å of the pocket — the flexible tail no longer drags down the average!", EMERALD),
+            ("Step 2: Scale Only by the Contact Zone", "A 10-residue binding strip gets the exact same score whether its linker is 10 or 300 amino acids long.", LIGHT_BLUE),
+            ("Step 3: Require a 5-Residue Zipper (Not 1 Random Bump)", "Five neighbors in a row must align together (0.48 Å match vs 25.1 Å random collision).", AMBER),
         ]
     elif visual_mode == "enzref_pslim":
-        title = "HOW ENZREF ORIGIN CENTERING MAKES DEAD BINDERS COLLAPSE TO ZERO"
-        eq_main = "d_react = r - v_bg      d_prod = p - v_bg      c_fwd = d_prod - d_react = p - r"
+        title = "HOW CENTERING ON THE ENZYME SEPARATES REAL REACTIONS FROM DEAD BINDERS"
+        eq_main = "Reaction Arrow  =  Product Position  -  Reactant Position  (Measured From the Pocket)"
         terms = [
-            ("Term 1: Shift Origin to Enzyme Background (v_bg)", "Measures how the substrate and product perturb the enzyme pocket itself.", LIGHT_BLUE),
-            ("Term 2: Directed Transition Vector c_fwd = p - r", "If a molecule binds without reacting (p == r), then c_fwd = 0 and FluxRank = 0.0000!", EMERALD),
-            ("Term 3: Exact Reaction-Reversal Antisymmetry", "Swapping reactant and product (r <-> p) flips c_fwd by 180°: Flux(e,p,r) = -Flux(e,r,p).", AMBER),
+            ("Step 1: Measure From the Enzyme's Point of View", "Place the coordinate origin right inside the catalytic pocket.", LIGHT_BLUE),
+            ("Step 2: Check If the Molecule Actually Changes (p - r)", "If a molecule binds without reacting (Product == Reactant), the arrow length drops to zero!", EMERALD),
+            ("Step 3: Flip the Arrow When the Reaction Runs Backward", "Swapping reactant and product flips the arrow 180 degrees automatically.", AMBER),
         ]
     elif visual_mode == "multipocket_posebusters":
-        title = "THE 3 GEOMETRIC LAWS OF MULTI-POCKET POSEBUSTERS VALIDATION"
-        eq_main = "Concavity(p) = |{ a : ||a - p|| <= 6.0 Å }| >= 11     RingRMSD <= 0.25 Å     d_ij / r_vdW >= 0.75"
+        title = "3 SIMPLE PHYSICAL CHECKS THAT CATCH DOCKING ILLUSIONS"
+        eq_main = "1. Roll a Water Sphere to Find Pockets   •   2. Keep Rings Flat   •   3. Strip Salt Ions"
         terms = [
-            ("Law 1: 24-Ray Fibonacci SAS Concavity Probe (r = 1.40 Å)", "Finds all buried concave pockets (pk1..pk5) across an O(1) 5.0 Å 3D voxel hash grid.", LIGHT_BLUE),
-            ("Law 2: 3x3 Jacobi SVD Aromatic Ring Planarity & VdW Ratios", "Rejects warped rings (>0.25 Å) and steric clashes (<0.75 VdW sum) in 1.65 ms.", EMERALD),
-            ("Law 3: Non-Hiding Dual-Ledger Salt Provenance", "Strips vendor [Na+]/[Cl-] counterions while logging raw_passes_all_21 = FALSE.", AMBER),
+            ("Check 1: Roll a Water Sphere Across the Surface", "Finds every true concave pocket (pk1..pk5) instead of guessing a single box in the empty middle.", LIGHT_BLUE),
+            ("Check 2: Keep Carbon Rings Flat & Atoms Uncrushed", "Rejects bent rings (> 0.25 Å) and overlapping atoms in 1.6 milliseconds.", EMERALD),
+            ("Check 3: Strip Loose Salt Ions Before Docking", "Removes bare sodium [Na+] counterions so the real drug molecule is tested.", AMBER),
         ]
     elif visual_mode == "zca_whitening":
-        title = "HOW SYMMETRIC ZCA WHITENING UNTANGLES THE 15-DIMENSIONAL CONE"
-        eq_main = "Sigma = (1/N) X_c^T X_c = V Lambda V^T    -->    W_ZCA = V (Lambda + eps*I)^(-1/2) V^T"
+        title = "HOW WHITENING SPREADS CROWDED AI VECTORS ACROSS ALL 1,280 DIRECTIONS"
+        eq_main = "1. Find the Crowded Cone   -->   2. Balance Every Axis   -->   3. Rotate Back Cleanly"
         terms = [
-            ("Term 1: Center & Decompose Corpus Covariance Sigma", "Exposes the 5.8 dominant SwiGLU axes where 99% of raw cosine similarity piles up.", LIGHT_BLUE),
-            ("Term 2: Rescale by Inverse Square-Root Eigenvalues Lambda^(-1/2)", "Equalizes variance across all 1,280 dimensions so no axis dominates.", EMERALD),
-            ("Term 3: Rotate Back by V^T to Original Coordinate Axes", "Preserves semantic axis alignment while lifting SCOPe-40 recall from 58.55% to 88.32%!", AMBER),
+            ("Step 1: Find the 6 Overcrowded Directions", "Raw AI embeddings pack 99% of their energy into a narrow 6-dimensional cone.", LIGHT_BLUE),
+            ("Step 2: Rescale So Every Direction Has Equal Voice", "Dividing by the spread of each axis wakes up the other 1,274 subtle structural features.", EMERALD),
+            ("Step 3: Rotate Back to the Original Coordinates", "Lifts family discovery accuracy from 58.6% to 88.3% across distant organisms!", AMBER),
         ]
     else:
-        title = "THE MATHEMATICAL INVARIANT BEHIND THE HEURISTIC"
-        eq_main = "pI = argzero_pH( Sum_i q_i(pH) )      &&      kabsch_rmsd(P, Q) = sqrt( (1/N) Sum ||R*p_i - q_i||^2 )"
+        title = "HOW NATURE CHANGES THE OUTER COAT WHILE LOCKING THE 3D CATALYTIC CORE"
+        eq_main = "1. Negative Outer Coat Holds Water in Salt   +   2. 3D Rotation Locks the 0.44 Å Pocket"
         terms = [
-            ("Term 1: Henderson-Hasselbalch Charge Bisection (pI = 4.38)", "Coating the outer surface in Asp-/Glu- carboxylates locks onto water in 3.5 M salt.", ORANGE),
-            ("Term 2: 3x3 Jacobi SVD Kabsch Rotation R = V * diag(1,1,det) * U^T", "Rotates two proteins from arbitrary orientations into sub-Angstrom pocket alignment.", EMERALD),
-            ("Term 3: Zero-IPC Execution Inside 8 KB Shared Buffers", "Evaluates physical invariants right where the 2.34M protein tuples live.", LIGHT_BLUE),
+            ("Step 1: Build a Negatively Charged Water Shield (pI = 4.38)", "Acidic surface amino acids hold onto water molecules even inside 3.5 M soda-lake salt.", ORANGE),
+            ("Step 2: Align the 3D Catalytic Triangle Directly", "Rotating the two proteins in 3D reveals the exact same 0.44 Å active site underneath!", EMERALD),
+            ("Step 3: Run the Check Directly Inside Database Memory", "Scans 2.34 million proteins in place without copying gigabytes of text to Python.", LIGHT_BLUE),
         ]
 
     draw_fitted_line(draw, title, cx, y1 + 36, 1520, SECONDARY_PURPLE, (FONT_H2, FONT_H3), center_x=True)
@@ -1219,24 +1306,24 @@ def draw_scene_csr_memory_anatomy(
 
     if visual_mode == "central_dogma_gist":
         engine_steps = [
-            ("1. Zero-Copy 8 KB Varlena Slice", "Reads DNA/protein sequence bytes directly in PostgreSQL shared buffers (0 Python socket copy).", PRIMARY_BLUE),
-            ("2. 100-Step SIMD pKa Bisection", "Evaluates Henderson-Hasselbalch charge Q(pH) across Asp/Glu carboxylates in 200 nanoseconds.", ORANGE),
-            ("3. 1D int4range GiST Index Probe", "Prunes non-overlapping genomic intervals via R-Tree bounding boxes in O(log N).", SECONDARY_PURPLE),
-            ("4. 3x3 Jacobi SVD Kabsch Kernel", "Verifies 0.44 Å catalytic triad alignment without external libraries.", EMERALD),
+            ("1. Read Directly From Memory Pages", "Inspects DNA and protein sequences in place without copying text out to Python.", PRIMARY_BLUE),
+            ("2. Fast Surface Charge Balance", "Tests how the protein's outer surface holds onto water in high salt (pI = 4.38).", ORANGE),
+            ("3. Interval Tree Safe-Harbor Filter", "Skips overlapping gene regions in a single tree lookup.", SECONDARY_PURPLE),
+            ("4. 3D Active-Site Alignment", "Confirms the 0.44 Å catalytic core matches even when 68% of the surface changed.", EMERALD),
         ]
     elif visual_mode == "morton_kabsch":
         engine_steps = [
-            ("1. 21-Bit Coordinate Quantization", "Maps 3D (X, Y, Z) floats into 21-bit integers with sub-millimeter precision.", PRIMARY_BLUE),
-            ("2. Bit-Interleaving (z_order_encode)", "Interleaves [Z_i | Y_i | X_i] bits into a single 64-bit BIGINT B-Tree index key.", LIGHT_BLUE),
-            ("3. 21-Level Octree Interior Pruning", "Skips Euclidean sqrt() on cubes marked fully_inside = TRUE (74x fewer atoms).", AMBER),
-            ("4. Stack-Allocated 3x3 Jacobi SVD", "Computes optimal Kabsch rotation matrix R with det(V U^T) chirality protection.", EMERALD),
+            ("1. Snap 3D Coordinates to a Grid", "Converts 3D (X, Y, Z) atom positions into clean integer grid steps.", PRIMARY_BLUE),
+            ("2. Zip X, Y, Z Bits Into One Number", "Interleaves the bits into a single 64-bit number that standard B-Trees can sort.", LIGHT_BLUE),
+            ("3. Skip Outer Cubes Automatically", "Prunes 98.6% of distant atoms before doing any 3D math (74x fewer atoms checked).", AMBER),
+            ("4. Lock the 3D Pocket Orientation", "Rotates the remaining pocket atoms into sub-Angstrom alignment.", EMERALD),
         ]
     else:
         engine_steps = [
-            ("1. Contact Pruning (PAE < 12.0 Å)", "Discards 99% of disordered background noise before writing to disk.", PRIMARY_BLUE),
-            ("2. 1-Byte u8 Quantization ('PGPA' CSR)", "Packs row offsets + 0.1 Å u8 values into 1,090 B (< 2,000 B TOAST threshold -> 0 TOAST I/O!).", LIGHT_BLUE),
-            ("3. O(1) 16-Byte Header Slice Peek", "Reads bytes 0..16 (min_pae, mini_pae_5x5, ipsae_min) via PG_DETOAST_DATUM_SLICE without unpacking.", AMBER),
-            ("4. Fused In-Database Rust Evaluation", "Audits 26,316 co-folded complexes/sec/core inside shared buffers (46.37x faster than Python).", EMERALD),
+            ("1. Keep Only Real Contacts (< 12 Å)", "Drops 99% of empty background noise before saving to disk.", PRIMARY_BLUE),
+            ("2. Fit Inside One 8 KB Database Page", "Compresses the profile under 1,300 bytes so it never spills into extra disk chunks.", LIGHT_BLUE),
+            ("3. Instant Header Peek (O(1) Speed)", "Checks the pre-computed pocket score in the first 16–32 bytes without unpacking.", AMBER),
+            ("4. Fast Hardware Bit-Counting", "Compares structural sketches in 2 CPU instructions at 58 million checks/sec.", EMERALD),
         ]
 
     active_step = min(len(engine_steps) - 1, int(sub_phase * len(engine_steps)))
@@ -1583,25 +1670,24 @@ def render_frame(
         takeaways = cfg.get(
             "takeaways",
             [
-                ("Nature Conserves 3D Physics, Not 1D Spelling", cfg.get("bio_problem", "")),
-                ("Good Heuristics Make False Positives Vanish", cfg.get("cs_mechanism", "")),
-                ("Explore Interactive 3D Models in Your Browser", f"{BLOG_URL}/pg-bio-videos/"),
+                ("1. Nature Conserves 3D Shape, Not 1D Spelling", "Two proteins can mutate 68% of their outer sequence while keeping the exact same 0.44 Å catalytic pocket."),
+                ("2. Focus on the Pocket, Ignore the Noise", "Filtering out floppy tails and empty space lets simple math find real binders in milliseconds."),
+                ("3. Explore the 3D Models Live in Your Browser", f"Rotate these aligned organisms in 3D at {BLOG_URL}/pg-bio-videos/"),
             ],
         )
-        if act_idx == 0 and bullets:
-            b_idx = min(len(bullets) - 1, int(slide_phase * len(bullets)))
-            focus_title = bullets[b_idx].lstrip("• ").strip()
+        if act_idx == 0:
+            focus_title = "KEY QUESTIONS WE ARE SOLVING IN THIS EPISODE"
+            focus_items = [b.lstrip("• ").strip() for b in bullets[:3]] if bullets else [cfg.get("bio_problem", "")]
             accent = PRIMARY_BLUE
-        elif act_idx == 1 and traps:
-            t_idx = min(len(traps) - 1, int(slide_phase * len(traps)))
-            focus_title = f"{traps[t_idx][0]}: {traps[t_idx][1]}"
+        elif act_idx == 1:
+            focus_title = "WHY NAIVE AVERAGES & STATIC SNAPSHOTS FALL INTO A TRAP"
+            focus_items = [f"{tr[0]} — {tr[1]}" for tr in traps[:3]] if traps else [cfg.get("bio_problem", "")]
             accent = ACCENT_PINK
         else:
-            k_idx = min(len(takeaways) - 1, int(slide_phase * len(takeaways)))
-            tk = takeaways[k_idx]
-            focus_title = f"{tk[0]} — {tk[1]}"
+            focus_title = "3 TAKEAWAYS FROM THIS HEURISTIC"
+            focus_items = [f"{tk[0]}: {tk[1]}" for tk in takeaways[:3]]
             accent = EMERALD
-        draw_scene_concept_spotlight(draw, active_beat_text, focus_title, cfg.get("speedup", ""), slide_phase, t, accent)
+        draw_scene_concept_spotlight(draw, act_idx, visual_mode, focus_title, focus_items, cfg.get("speedup", ""), slide_phase, t, accent)
 
     elif scene_kind == "MATRIX_HEATMAP_ZOOM":
         draw_scene_matrix_heatmap_zoom(draw, visual_mode, active_beat_text, slide_phase, t)

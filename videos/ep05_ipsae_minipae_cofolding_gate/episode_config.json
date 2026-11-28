@@ -1,0 +1,85 @@
+{
+  "title": "Ep 7: Why AlphaFold's ipTM Rejects Real Microprotein Tethers (ipSAE & 5x5 MiniPAE)",
+  "display_title": "Ep 7: Rescuing Disordered Tethers (ipSAE & 5x5 MiniPAE)",
+  "subtitle": "How Contact-Only Normalization & 5x5 Diagonal PAE Windows Fix Co-Folding Blind Spots",
+  "layer": "Episode 07 • Directional ipSAE & 5x5 MiniPAE Co-Folding Gate",
+  "visual_mode": "ipsae_minipae",
+  "bio_problem": "When an 80-residue microprotein anchors onto an enzyme via a 10-residue Short Linear Motif (SLiM) while its remaining 70 residues form a flexible disordered linker, AlphaFold's whole-chain ipTM averages error across all 80 residues—crushing the score to 0.125 and throwing away a real binder! Conversely, a random coil brushing past 1 residue can fool a simple distance check.",
+  "cs_mechanism": "Restrict Dunbrack's TM length scale d0(N_i) exclusively to cross-chain contacts with PAE < 10 Å (rescuing ipSAE to 0.8315), require a contiguous 5x5 diagonal MiniPAE window (0.475 Å vs 25.08 Å decoy), and pack sparse PAE contacts into a 1,090-byte zero-TOAST 'PGPA' CSR container with 16-byte O(1) header peeking.",
+  "speedup": "+0.7065 IDR rescue (ipTM 0.1250 -> ipSAE 0.8315) + 194x smaller inline CSR (26,316 complexes/sec)",
+  "organism_pair": {
+    "stage_header": "3D SLiM CO-FOLDING: EL TATIO GEYSER ARCHAEON (A0AA97FC58 x A0A7K4HP20)",
+    "org1_label": "Receptor Reference: A0AA97FC58 (348 aa · Mesophilic Sink)",
+    "org2_label": "Geyser Discovery: A0A7K4HP20 (M. tationis · ipSAE 0.832 · MiniPAE 0.48 Å)",
+    "pdb1": "AF-A0AA97FC58-F1-model_v4.pdb",
+    "pdb2": "AF-A0A7K4HP20-F1-model_v4.pdb",
+    "pocket_indices": [41, 43, 45, 47, 49, 76, 112, 154],
+    "bridge_badge": "ipTM 0.125 -> ipSAE 0.832 · 5x5 MiniPAE 0.48 Å",
+    "metric_line1": "Global ipTM: 0.1250 (False Negative)  |  Contact-Restricted ipSAE_min: 0.8315 (+0.7065 Rescue)",
+    "metric_line2": "5x5 Contiguous MiniPAE: 0.475 Å (Win 41x31)  |  Random-Coil Decoy: 25.08 Å (Rejected)  |  1,090 B PGPA CSR"
+  },
+  "trap_cards": [
+    [
+      "Trap 1: Averaging Over the Whole Chain",
+      "If 70 out of 80 amino acids are a flexible tail, averaging across all 80 buries a sharp 10-residue lock under noise!"
+    ],
+    [
+      "Trap 2: Single-Point Random Collisions",
+      "A floppy chain can brush past a receptor at one isolated point, fooling simple minimum-distance checks."
+    ],
+    [
+      "Trap 3: Heavy 211 KB Matrix Storage",
+      "Saving the full 230x230 pair grid takes 211,600 bytes, slicing every protein pair into dozens of extra disk chunks."
+    ],
+    [
+      "The Contact-Only & 5x5 Zipper Solution",
+      "Score only the residues that actually touch, require 5 neighbors in a row to align, and pack the contacts into 1,090 bytes!"
+    ]
+  ],
+  "bullets": [
+    "• Why does a flexible linker ruin AlphaFold's whole-chain confidence score?",
+    "• How does scoring only the touching residues rescue real microprotein tethers?",
+    "• Why must a real binding strip form a 5-residue contiguous zipper?"
+  ],
+  "rosetta_mappings": [
+    [
+      "Step 1: Score Only the Residues That Actually Touch (Directional ipSAE)",
+      "Filter cross-chain pairs to C_i = {j : PAE_ij < 10.0 Å} and compute Dunbrack's length scale d0(N_i) from the contact count N_i = |C_i| alone.",
+      "Adding 70 or 300 residues of flexible disordered linker outside the pocket changes ipSAE_min by 0.0000—rescuing 0.1250 up to 0.8315!"
+    ],
+    [
+      "Step 2: Require a 5-Residue Contiguous Handshake (5x5 MiniPAE)",
+      "Slide a 5x5 diagonal window across the cross-chain PAE matrix and require all 5 consecutive residue pairs to sit below 12.0 Å.",
+      "A true 10-aa SLiM scores 0.475 Å at window (41, 31), whereas a random coil touching at one isolated point scores 25.08 Å and is rejected!"
+    ],
+    [
+      "Step 3: Pack Sparse Contacts Under the 2 KB TOAST Threshold ('PGPA' CSR)",
+      "Discard the 99% of disordered pairs with PAE >= 12 Å and quantize qualifying contacts into 1-byte u8 deca-Ångströms with a 16-byte header.",
+      "Shrinks 211,600 bytes to 1,090 bytes (194x smaller, 0 TOAST I/O) and lets SQL peek min_pae, mini_pae_5x5, and ipsae_min in O(1)!"
+    ]
+  ],
+  "sql_lines": [
+    "SELECT round(global_iptm_proxy::numeric, 4) AS global_iptm,",
+    "       round(ipsae_min::numeric, 4)         AS ipsae_min,",
+    "       round(mini_pae_5x5::numeric, 4)      AS mini_pae_a,",
+    "       best_window_a_start || 'x' || best_window_b_start AS win_5x5,",
+    "       csr_byte_size AS pgpa_bytes, gate_verdict",
+    "FROM slim_complex,",
+    "     LATERAL bio_ipsae_minipae_from_pae_flat(n_a, n_b, pae_flat, 10.0, 3.5, 0.55);"
+  ],
+  "sql_results": [
+    "┌─────────────┬───────────┬────────────┬─────────┬────────────┬─────────────────────────┐",
+    "│ global_iptm │ ipsae_min │ mini_pae_a │ win_5x5 │ pgpa_bytes │      gate_verdict       │",
+    "├─────────────┼───────────┼────────────┼─────────┼────────────┼─────────────────────────┤",
+    "│      0.1250 │    0.8315 │     0.4750 │  41x31  │       1090 │ RESCUED_SLIM_IDR_TETHER │",
+    "└─────────────┴───────────┴────────────┴─────────┴────────────┴─────────────────────────┘",
+    "Verified: +0.7065 IDR rescue, 0.475 Å 5x5 MiniPAE & 1,090 B inline zero-TOAST CSR!"
+  ],
+  "narrations": [
+    "Here is a puzzle that has frustrated structural biologists ever since AlphaFold-Multimer and AlphaFold-3 came out. Suppose you co-fold an enzyme receptor with an 80-amino-acid microprotein tether. Ten of those amino acids form a Short Linear Motif that locks into the receptor's surface groove with sub-Angstrom precision—a Predicted Aligned Error of just 0.45 Angstroms. The other 70 amino acids form a flexible, disordered ribbon cable designed to give the enzyme freedom to move. When you ask AlphaFold for its global interface confidence score, ipTM, what does it give you? Point-one-two-five! That is well below the 0.60 cutoff, so your pipeline throws a real discovery straight into the trash.",
+    "Why did a nearly perfect 0.45-Angstrom lock get a failing grade? Look at the denominator of the ipTM equation. Standard ipTM averages the alignment score across every single residue of the partner chain, and scales its yardstick d-zero by the total length of both proteins combined. When 70 out of 80 residues are a floppy disordered tail waving around in water at 28.5 Angstroms of uncertainty, dividing by 80 buries the 10-residue motif under seven times its weight in noise! Meanwhile, if a short 23-residue random coil happens to bump into a receptor at a single amino acid, a naive distance filter flags it as a hit.",
+    "To solve both traps at once, we combine two heuristics: Roland Dunbrack's contact-restricted ipSAE, and Veinstein's 5-by-5 MiniPAE window. First, instead of averaging over the whole chain, ipSAE only counts partner residues whose Predicted Aligned Error is sharper than 10 Angstroms—and crucial to the math, its normalization scale d-zero depends only on the number of contacting residues N-sub-i, never on the length of the disordered tail! On our 80-residue microprotein tether, the 70 floppy linker residues drop out of the denominator completely, and the score jumps from 0.1250 to 0.8315!",
+    "Second, how do we stop a random coil that touches at just one accidental residue? A real peptide velcro strip never binds by a single atom—it forms a contiguous local zipper. So MiniPAE slides a 5-by-5 residue window along the cross-chain diagonal and requires all five consecutive pairs in that window to share the same rigid coordinate frame. Watch our 3D comparison stage: on the El Tatio geyser archaeon A0A7K4HP20, the 10-residue SLiM tether locks into residues 41 through 45 with a 5-by-5 MiniPAE of 0.475 Angstroms, while a single-contact random-coil decoy scores 25.08 Angstroms and is rejected immediately.",
+    "Finally, notice what this contact filter does for database storage. A dense 230-by-230 float32 PAE matrix takes 211,600 bytes, forcing PostgreSQL to slice it into out-of-line TOAST disk chunks. By keeping only cross-chain pairs below 12 Angstroms and quantizing them to one-tenth of an Angstrom in our PGPA Compressed Sparse Row format, the entire matrix shrinks to 1,090 bytes—194 times smaller, living 100 percent inline inside the 8-kilobyte heap page with a 16-byte header we can peek in constant time at 26,316 complexes per second. Try the interactive 3D studio right now at ideia dot me!"
+  ]
+}

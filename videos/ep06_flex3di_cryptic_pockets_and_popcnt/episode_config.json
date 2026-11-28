@@ -20,27 +20,26 @@
   },
   "trap_cards": [
     [
-      "Trap 1: The Static 0-Kelvin Crystal Fallacy",
-      "A static PDB structure shows only one frozen conformation. If a catalytic pocket's helical lid is closed in that frame, rigid cavity scanners miss it completely!"
+      "Trap 1: Frozen Crystal Snapshots",
+      "A single static structure shows only one frozen moment. If a pocket's lid happens to be closed, rigid scanners miss it!"
     ],
     [
-      "Trap 2: Confusing Cryptic Lids with Floppy Disordered Loops",
-      "High flexibility is not enough: an unstructured surface loop (H_3Di > 0.70) pays a 3.82 kcal/mol entropy penalty and cannot hold a substrate."
+      "Trap 2: Confusing Breathing Lids with Floppy Tails",
+      "A floppy surface loop wiggles randomly and cannot hold a molecule, whereas a real pocket lid hinges cleanly between open and closed."
     ],
     [
-      "Trap 3: The 24 KB Molecular Dynamics TOAST Wall",
-      "Storing a dense 300x20 float32 3Di probability matrix (24,000 B) forces PostgreSQL to spill every protein into 12 out-of-line pg_toast disk chunks."
+      "Trap 3: Heavy Multi-Chunk Disk Storage",
+      "Saving full 20-state probability grids takes 24,000 bytes per protein, spilling across 12 extra database disk chunks."
     ],
     [
-      "The Goldilocks 3Di Entropy & 128-Bit POPCNT Eureka",
-      "Cryptic lids toggle cleanly between 2 or 3 local 3Di states (0.29 <= H_3Di <= 0.70), fitting inside a 1,232 B inline 'PGFP' container with a 16 B POPCNT sketch!"
+      "The 2-State Hinge & Compact Sketch Solution",
+      "Real breathing lids toggle between just 2 main shapes—fitting inside one 1,232-byte record with a fast 128-bit shape sketch!"
     ]
   ],
   "bullets": [
-    "• Why do static 3D crystal structures miss nearly half of all real enzyme pockets?",
-    "• How does 20-state Foldseek 3Di Shannon entropy separate cryptic lids from floppy loops?",
-    "• Why does a 1,232-byte 'PGFP' container avoid PostgreSQL TOAST disk chunks completely?",
-    "• How do we compare two 3D protein folds in 2 CPU instructions using a 128-bit 64-hot sketch?"
+    "• Why do static 3D crystal snapshots miss nearly half of all real enzyme pockets?",
+    "• How do we tell a real breathing pocket lid apart from a floppy surface loop?",
+    "• How can we fit a protein's flexibility profile into 1,232 bytes with zero disk spill?"
   ],
   "rosetta_mappings": [
     [
