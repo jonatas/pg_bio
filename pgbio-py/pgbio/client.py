@@ -1,6 +1,6 @@
 import psycopg
 import json
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from .models import (
     Protein,
     Atom,
@@ -22,6 +22,8 @@ from .models import (
     BioIpsaeMinipaeAudit,
     BioBeneinReversionCandidate,
     BioCrypticFlexPocket,
+    BioCgrOodGateResult,
+    BioMetalloenzymeAudit,
 )
 
 class PgBioClient:
@@ -1288,6 +1290,129 @@ class PgBioClient:
                     )
                     for r in cur.fetchall()
                 ]
+
+    def pack_cgr_ood_container(
+        self,
+        reactant_smiles: str,
+        product_smiles: str,
+        zca16_features: Optional[List[float]] = None,
+        pocket_z_order: int = 0,
+    ) -> bytes:
+        """
+        Packs a reaction (`reactant_smiles`, `product_smiles`) and 16-D ZCA-whitened features
+        into an exact 96-byte zero-TOAST `"PGRX"` container (`bio_pack_cgr_ood_container`).
+        """
+        feats = zca16_features or []
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT bio_pack_cgr_ood_container(%s, %s, %s::float4[], %s);",
+                    (reactant_smiles, product_smiles, feats, pocket_z_order),
+                )
+                return bytes(cur.fetchone()[0])
+
+    def peek_cgr_ood_header(self, pgrx_bytea: bytes) -> Dict[str, Any]:
+        """
+        O(1) 24-byte header peek on a 96-byte `"PGRX"` container (`bio_peek_cgr_ood_header`).
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT n_reactant_heavy, n_product_heavy, n_bonds_broken, n_bonds_formed,
+                           cgr_active_bits, mahalanobis_d2, chi2_p_survival,
+                           passes_chi2_95_gate, ood_verdict, byte_size
+                    FROM bio_peek_cgr_ood_header(%s);
+                    """,
+                    (pgrx_bytea,),
+                )
+                r = cur.fetchone()
+                return {
+                    "n_reactant_heavy": int(r[0]),
+                    "n_product_heavy": int(r[1]),
+                    "n_bonds_broken": int(r[2]),
+                    "n_bonds_formed": int(r[3]),
+                    "cgr_active_bits": int(r[4]),
+                    "mahalanobis_d2": float(r[5]),
+                    "chi2_p_survival": float(r[6]),
+                    "passes_chi2_95_gate": bool(r[7]),
+                    "ood_verdict": r[8],
+                    "byte_size": int(r[9]),
+                }
+
+    def evaluate_cgr_mahalanobis_ood_gate(
+        self,
+        pgrx_query: bytes,
+        pgrx_reference: bytes,
+        chi2_d2_cutoff: float = 26.2962,
+    ) -> BioCgrOodGateResult:
+        """
+        Evaluates 256-bit hardware POPCNT Condensed Graph of Reaction (CGR) similarity and
+        16-D ZCA-whitened Diagonal Mahalanobis chi2(16) Out-of-Distribution (OOD) gating.
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT cgr_tanimoto_256, broken_bond_tanimoto, formed_bond_tanimoto,
+                           cgr_hamming_dist, query_mahalanobis_d2, query_chi2_p_survival,
+                           latent_zca16_l2_dist, passes_ood_gate, gate_verdict
+                    FROM bio_cgr_mahalanobis_ood_gate(%s, %s, %s);
+                    """,
+                    (pgrx_query, pgrx_reference, chi2_d2_cutoff),
+                )
+                r = cur.fetchone()
+                return BioCgrOodGateResult(
+                    cgr_tanimoto_256=float(r[0]),
+                    broken_bond_tanimoto=float(r[1]),
+                    formed_bond_tanimoto=float(r[2]),
+                    cgr_hamming_dist=int(r[3]),
+                    query_mahalanobis_d2=float(r[4]),
+                    query_chi2_p_survival=float(r[5]),
+                    latent_zca16_l2_dist=float(r[6]),
+                    passes_ood_gate=bool(r[7]),
+                    gate_verdict=r[8],
+                )
+
+    def audit_metalloenzyme_cshm_bvs(
+        self,
+        pdb_text: str,
+        metal_symbol: str = "ZN",
+        target_oxidation_state: int = 2,
+        cutoff_radius_a: float = 2.65,
+    ) -> BioMetalloenzymeAudit:
+        """
+        Audits 3D Metalloenzyme First-Shell Coordination Polyhedron Continuous Shape Measure (`CShM`),
+        Brown-Altermatt Bond Valence Sum (`BVS`), and Open Catalytic Vacancy Cone Angle (`bio_metalloenzyme_cshm_bvs_audit`).
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT metal_element, coord_number, best_polyhedron, cshm_score,
+                           bvs_valence_sum, bvs_abs_deviation, nvecsum,
+                           open_catalytic_angle_deg, donor_residues,
+                           passes_metallo_gate, gate_verdict, packed_pgmc
+                    FROM bio_metalloenzyme_cshm_bvs_audit(%s, %s, %s, %s);
+                    """,
+                    (pdb_text, metal_symbol, target_oxidation_state, cutoff_radius_a),
+                )
+                r = cur.fetchone()
+                return BioMetalloenzymeAudit(
+                    metal_element=r[0],
+                    coord_number=int(r[1]),
+                    best_polyhedron=r[2],
+                    cshm_score=float(r[3]),
+                    bvs_valence_sum=float(r[4]),
+                    bvs_abs_deviation=float(r[5]),
+                    nvecsum=float(r[6]),
+                    open_catalytic_angle_deg=float(r[7]),
+                    donor_residues=list(r[8]),
+                    passes_metallo_gate=bool(r[9]),
+                    gate_verdict=r[10],
+                    packed_pgmc=bytes(r[11]),
+                )
+
 
 
 
