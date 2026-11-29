@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "last_synced_at": "2026-11-28T19:18:37.318116+00:00",
+  "last_synced_at": "2026-11-29T12:25:08.262700+00:00",
   "database_uri": "postgresql://localhost:28818/bio_demo",
   "research_attempts": [
     {
@@ -41,21 +41,26 @@
       "paper_title": "Metal Mers Canonical Coordination Polyhedra, Continuous Shape Measure (CShM) & Bond Valence Sum (BVS) Metalloenzyme Gate (Shan et al. Oct 2026)",
       "paper_ref": "bioRxiv 10.64898/2026.10.13.758590 | bioRxiv 10.64898/2026.04.23.720277",
       "pg_strategy": "Evaluate Continuous Shape Measure (CShM <= 3.5 against Td/D3h/Oh), Brown-Altermatt Bond Valence Sum (|BVS - Z_ox| <= 0.35), and open catalytic vacancy cone (>= 32 deg) in zero-allocation Rust.",
-      "worktree_path": null,
-      "branch_name": null,
-      "status": "Proposed",
-      "theory_test_name": null,
+      "worktree_path": "/Users/jonatas/code/pg_bio/.worktrees/metalmers-cgr-mahalanobis",
+      "branch_name": "feat/layer24-metalmers-cshm-bvs-cgr-mahalanobis",
+      "status": "Published",
+      "theory_test_name": "test_layer24_cgr_mahalanobis_and_metallo_cshm",
       "benchmark_summary": {
-        "cshm_gate": "<= 3.5",
-        "target_throughput": ">95,000 metal sites/sec/core"
+        "pgmc_bytes": 128,
+        "pgrx_bytes": 96,
+        "occluded_cone_deg": 65.38,
+        "speedup_vs_python": 40.44,
+        "catalytic_cone_deg": 97.28,
+        "metallo_sites_per_sec": 5335469,
+        "cgr_mahalanobis_per_sec": 7046285
       },
-      "pr_number": null,
-      "pr_url": null,
-      "blog_post_slug": null,
+      "pr_number": 24,
+      "pr_url": "https://github.com/jonatas/pg_bio/pull/24",
+      "blog_post_slug": "2026-11-29-metalmers-cshm-bvs-cgr-mahalanobis-ood-gate-pg-bio.md",
       "video_backlog_id": null,
       "notes": null,
       "created_at": "2026-11-28 15:44:11.876011-03",
-      "updated_at": "2026-11-28 15:44:11.876011-03"
+      "updated_at": "2026-11-29 09:25:07.86531-03"
     },
     {
       "attempt_id": 127,
@@ -120,21 +125,26 @@
       "paper_title": "Condensed Graph of Reaction (CGR) Transition-State Bit-Vectors & Mahalanobis Enzyme-Reaction OOD Confidence Gate (EzHit Oct 2026; VenusRXN Mar 2026)",
       "paper_ref": "doi:10.64898/2026.10.15.759509 | doi:10.64898/2026.03.09.710689",
       "pg_strategy": "Overlay reactant and product molecular graphs into a 32-byte Condensed Graph of Reaction (CGR) dynamic bond-change POPCNT sketch and evaluate SIMD int8 diagonal-precision Mahalanobis OOD confidence in ZCA-whitened PLM x Reaction space at >1.5M pairs/sec/core.",
-      "worktree_path": null,
-      "branch_name": null,
-      "status": "Proposed",
-      "theory_test_name": null,
+      "worktree_path": "/Users/jonatas/code/pg_bio/.worktrees/metalmers-cgr-mahalanobis",
+      "branch_name": "feat/layer24-metalmers-cshm-bvs-cgr-mahalanobis",
+      "status": "Published",
+      "theory_test_name": "test_layer24_cgr_mahalanobis_and_metallo_cshm",
       "benchmark_summary": {
-        "cgr_sketch_bytes": "32 B bond-change POPCNT sketch",
-        "target_throughput": ">1.5M pairs/sec/core"
+        "pgmc_bytes": 128,
+        "pgrx_bytes": 96,
+        "occluded_cone_deg": 65.38,
+        "speedup_vs_python": 40.44,
+        "catalytic_cone_deg": 97.28,
+        "metallo_sites_per_sec": 5335469,
+        "cgr_mahalanobis_per_sec": 7046285
       },
-      "pr_number": null,
-      "pr_url": null,
-      "blog_post_slug": null,
+      "pr_number": 24,
+      "pr_url": "https://github.com/jonatas/pg_bio/pull/24",
+      "blog_post_slug": "2026-11-29-metalmers-cshm-bvs-cgr-mahalanobis-ood-gate-pg-bio.md",
       "video_backlog_id": null,
       "notes": "Proposed by Daily Bioinformatics Literature Sub-Agent (2026-11-27).",
       "created_at": "2026-11-27 09:08:58.64146-03",
-      "updated_at": "2026-11-27 09:08:58.64146-03"
+      "updated_at": "2026-11-29 09:25:07.86531-03"
     },
     {
       "attempt_id": 68,
@@ -271,7 +281,7 @@
       "video_backlog_id": 29,
       "notes": "Merged in PR #20, published blog post on ideia.me, and rendered Episode 07 Veritasium-style video (ep05_ipsae_minipae_cofolding_gate).",
       "created_at": "2026-11-26 18:25:41.143486-03",
-      "updated_at": "2026-11-28 16:18:37.311437-03"
+      "updated_at": "2026-11-29 09:25:08.233976-03"
     },
     {
       "attempt_id": 17,
@@ -344,7 +354,7 @@
       "video_backlog_id": 2,
       "notes": "Merged in PR #19; tying together with PR #16 in unified blog post and video backlog.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-28 16:18:37.311437-03"
+      "updated_at": "2026-11-29 09:25:08.233976-03"
     },
     {
       "attempt_id": 4,
@@ -370,7 +380,7 @@
       "video_backlog_id": 1,
       "notes": "Merged in PR #16; tying together with PR #19 in unified blog post and video backlog.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-28 16:18:37.311437-03"
+      "updated_at": "2026-11-29 09:25:08.233976-03"
     },
     {
       "attempt_id": 3,
@@ -395,7 +405,7 @@
       "video_backlog_id": null,
       "notes": "Merged in PR #15 and published on ideia.me.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-28 16:18:37.311437-03"
+      "updated_at": "2026-11-29 09:25:08.233976-03"
     },
     {
       "attempt_id": 2,
@@ -419,7 +429,7 @@
       "video_backlog_id": null,
       "notes": "Merged in PR #14 and published on ideia.me.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-28 16:18:37.311437-03"
+      "updated_at": "2026-11-29 09:25:08.233976-03"
     },
     {
       "attempt_id": 1,
@@ -444,7 +454,7 @@
       "video_backlog_id": null,
       "notes": "Merged in PR #13 and published on ideia.me.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-28 16:18:37.311437-03"
+      "updated_at": "2026-11-29 09:25:08.233976-03"
     }
   ],
   "video_backlog": [
@@ -461,7 +471,7 @@
       "speedup_metric": "20.96x faster than Python/RDKit pull (1.65 ms/complex across 120 complexes)",
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-28 16:18:37.311437-03"
+      "updated_at": "2026-11-29 09:25:08.233976-03"
     },
     {
       "video_id": 2,
@@ -476,7 +486,7 @@
       "speedup_metric": "2.09M EnzRef 1280-D triplets/sec/core & 617.8k ZCA-whitened SLiM windows/sec/core",
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-28 16:18:37.311437-03"
+      "updated_at": "2026-11-29 09:25:08.233976-03"
     },
     {
       "video_id": 29,
@@ -491,7 +501,7 @@
       "speedup_metric": "+0.7065 IDR rescue (ipTM 0.1250 -> ipSAE 0.8315) + 194.13x smaller inline CSR (26,316 complexes/sec/core)",
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-27 09:38:12.46352-03",
-      "updated_at": "2026-11-28 16:18:37.311437-03"
+      "updated_at": "2026-11-29 09:25:08.233976-03"
     },
     {
       "video_id": 60,
@@ -507,6 +517,21 @@
       "status": "Rendered",
       "created_at": "2026-11-28 16:18:36.467947-03",
       "updated_at": "2026-11-28 16:18:36.467947-03"
+    },
+    {
+      "video_id": 73,
+      "episode_slug": "ep07_metalmers_cshm_bvs_and_cgr_mahalanobis",
+      "title": "Ep 9: Catalytic Metal Cages vs. Zinc Fingers (CShM, BVS & CGR Reaction Sketches)",
+      "layer_name": "Layer 24: 3D Metalloenzyme CShM/BVS & 96-Byte CGR Mahalanobis Gate",
+      "attempt_code": "ATT-2026-11-28-METALMERS-COORDINATION-THEOZYME-GATE",
+      "pr_number": 24,
+      "blog_post_slug": "2026-11-29-metalmers-cshm-bvs-cgr-mahalanobis-ood-gate-pg-bio.md",
+      "bio_problem": "Structural ZnCys4 zinc fingers and catalytic His3-H2O metalloenzymes both form near-ideal tetrahedra, while spectator rings and OOD queries fool reaction predictors.",
+      "cs_mechanism": "3D CShM/BVS + 64-ray vacancy cone in 128-byte PGMC container + 256-bit CGR POPCNT & 16-D ZCA Diagonal Mahalanobis Chi2(16) OOD gate in 96-byte PGRX container.",
+      "speedup_metric": "7.05M CGR+Mahalanobis checks/sec (40.4x faster than Python) + 5.34M 3D Metal Sites/sec + 96 B Zero-TOAST",
+      "status": "Published_IdeiaMe",
+      "created_at": "2026-11-29 09:25:07.86531-03",
+      "updated_at": "2026-11-29 09:25:07.86531-03"
     }
   ]
 }

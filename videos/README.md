@@ -29,3 +29,6 @@ Welcome to the `pg_bio` video and interactive 3D tutoring directory! Every serie
 
 ### 5. [Episode 08 (Layer 23): How Proteins Breathe in 3D (`3Di` Conformational Entropy, Cryptic Pockets & 128-Bit `POPCNT`)](ep06_flex3di_cryptic_pockets_and_popcnt/studio_deck.html)
 * [MP4 Video](ep06_flex3di_cryptic_pockets_and_popcnt/ep06_flex3di_cryptic_pockets_and_popcnt.mp4) • [Interactive Studio Deck](ep06_flex3di_cryptic_pockets_and_popcnt/studio_deck.html) • [Talk Track](ep06_flex3di_cryptic_pockets_and_popcnt/talk_track.md) • [Live SQL](ep06_flex3di_cryptic_pockets_and_popcnt/live_demo.sql)
+
+### 6. [Episode 09 (Layer 24): Catalytic Metal Cages vs. Zinc Fingers (`CShM`, `BVS` & 96-Byte `CGR` Mahalanobis Gate)](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/studio_deck.html)
+* [MP4 Video](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/ep07_metalmers_cshm_bvs_and_cgr_mahalanobis.mp4) • [Interactive Studio Deck](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/studio_deck.html) • [Talk Track](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/talk_track.md) • [Live SQL](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/live_demo.sql)

@@ -1,0 +1,82 @@
+{
+  "title": "Ep 9: Catalytic Metal Cages vs. Zinc Fingers (CShM, BVS & CGR Reaction Sketches)",
+  "display_title": "Ep 9: Catalytic Metal Cages & Reaction Sketches (CShM & CGR)",
+  "subtitle": "How Open Coordination Cones, Bond Valence & Reaction Difference Graphs Spot Real Metalloenzymes",
+  "layer": "Episode 09 • 3D Metalloenzyme CShM/BVS & 96-Byte CGR Mahalanobis Gate",
+  "visual_mode": "ipsae_minipae",
+  "bio_problem": "Nearly half of all enzymes rely on a catalytic metal ion like Zinc or Iron to slice tough chemical bonds. Yet if you simply search 3D structures for a Zinc atom surrounded by four amino acids in a neat pyramid, half your hits are dead structural Zinc fingers where the metal is buried alive with zero room for a substrate to enter! At the same time, AI reaction predictors often hallucinate activity on strange synthetic molecules far outside their training data.",
+  "cs_mechanism": "Audit the 3D metal cage for ideal bond distances (Bond Valence Sum ~ 2.0), ideal pyramid shape (Continuous Shape Measure <= 3.5), and a wide-open 97-degree substrate entrance cone inside a 128-byte record—then subtract reactant bonds from product bonds in a 96-byte reaction container with an out-of-distribution safety gate.",
+  "speedup": "7.05M CGR+Mahalanobis checks/sec (40.4x faster than Python) + 5.34M 3D Metal Sites/sec + 96 B Zero-TOAST",
+  "organism_pair": {
+    "stage_header": "3D METALLOENZYME CAGE: CYANIDE MBL-RHODANESE CHAMELEON (A0ABD6AX71 x M0AE48)",
+    "org1_label": "Reference Metalloenzyme: A0ABD6AX71 (396 aa · MBL Zn2+ Baseline)",
+    "org2_label": "Soda-Lake Chameleon: M0AE48 (N. chahannaoensis · CShM 0.00 · Cone 97.3°)",
+    "pdb1": "AF-A0ABD6AX71-F1-model_v4.pdb",
+    "pdb2": "AF-M0AE48-F1-model_v4_aligned.pdb",
+    "pocket_indices": [58, 60, 118, 120, 198, 338, 340],
+    "bridge_badge": "Zn2+ BVS = 1.97 · Open Cone = 97.3° · 96B CGR Gate",
+    "metric_line1": "Catalytic Zn2+ His3·H2O: CShM = 0.00, BVS = 1.97, Open Cone = 97.3° (PASS)  |  Closed ZnCys4 Finger: 65.4° (REJECTED)",
+    "metric_line2": "256-Bit CGR Match: 0.9091  |  In-Dist Mahalanobis D²: 2.54 (p = 0.9999)  |  OOD Hallucination: D² = 57.67 (REJECTED)"
+  },
+  "trap_cards": [
+    [
+      "Trap 1: The Zinc-Finger Mirage",
+      "A structural Zinc finger holds a metal atom in a perfect 4-corner pyramid—but all 4 corners are locked by protein chains, leaving zero room for a substrate!"
+    ],
+    [
+      "Trap 2: Spectator Ring Noise in Reactions",
+      "Comparing whole molecules drowns the 1 bond that actually breaks or forms under dozens of unreactive background carbon rings."
+    ],
+    [
+      "Trap 3: AI Out-of-Distribution Hallucinations",
+      "Neural networks trained on natural metabolites often guess high reaction speeds on alien synthetic molecules far outside their training zone."
+    ],
+    [
+      "The Open Cone & 96-Byte Reaction Difference Solution",
+      "Require an open 97-degree entrance cone on the metal ion, subtract reactant bonds from product bonds, and check the 16-axis safety boundary!"
+    ]
+  ],
+  "bullets": [
+    "• How do we tell a working catalytic metal center apart from a dead structural Zinc finger?",
+    "• Why does subtracting reactant bonds from product bonds isolate the true reaction center?",
+    "• How does a 96-byte container stop AI models from hallucinating on alien molecules?"
+  ],
+  "rosetta_mappings": [
+    [
+      "Step 1: Check Metal Bond Valence & Open Entrance Cone",
+      "Verify that the metal's bond distances sum to its +2 charge (BVS = 1.97) and cast 64 rays to confirm an open >= 80-degree entrance cone.",
+      "Separates active catalytic His3·H2O zinc centers (97.3-degree open cone) from closed ZnCys4 zinc fingers (65.4 degrees)!"
+    ],
+    [
+      "Step 2: Subtract Reactant Bonds From Product Bonds (256-Bit CGR)",
+      "Cancel out all unchanged background rings and hash only the broken and newly formed bonds into a 256-bit reaction difference sketch.",
+      "Compares true reaction mechanisms in 4 hardware bit-count instructions at 7.05 million pairs per second!"
+    ],
+    [
+      "Step 3: Gate Out-of-Distribution Guesses in 96 Bytes ('PGRX')",
+      "Sum the squared distance across 16 balanced whitened axes (Mahalanobis D-squared) and check the 95% confidence boundary (<= 26.30).",
+      "Verifies real in-distribution reactions (D-squared = 2.54) while rejecting wild out-of-distribution hallucinations (D-squared = 57.67)!"
+    ]
+  ],
+  "sql_lines": [
+    "SELECT metal_element, coord_number AS cn, best_polyhedron,",
+    "       cshm_score, bvs_valence_sum AS bvs, open_catalytic_angle_deg AS cone_deg,",
+    "       passes_metallo_gate AS pass, gate_verdict, octet_length(packed_pgmc) AS pgmc_b",
+    "FROM bio_metalloenzyme_cshm_bvs_audit(sample_catalytic_zn_pdb(), 'ZN', 2, 2.65);"
+  ],
+  "sql_results": [
+    "┌───────────────┬────┬─────────────────┬────────────┬────────┬──────────┬──────┬────────────────────────────┬────────┐",
+    "│ metal_element │ cn │ best_polyhedron │ cshm_score │  bvs   │ cone_deg │ pass │        gate_verdict        │ pgmc_b │",
+    "├───────────────┼────┼─────────────────┼────────────┼────────┼──────────┼──────┼────────────────────────────┼────────┤",
+    "│ ZN            │  4 │ TETRAHEDRAL_TD  │     0.0000 │ 1.9672 │  97.2836 │ t    │ CATALYTIC_METALLO_THEOZYME │    128 │",
+    "└───────────────┴────┴─────────────────┴────────────┴────────┴──────────┴──────┴────────────────────────────┴────────┘",
+    "Verified: 5.34M 3D Metal Sites/sec (128 B PGMC) & 7.05M CGR+Mahalanobis Gates/sec (96 B PGRX)!"
+  ],
+  "narrations": [
+    "Nearly half of all enzymes in nature use a metal atom—like Zinc, Iron, or Copper—as a tiny atomic blowtorch to snap tough chemical bonds. When we hunt through 2.34 million dark-proteome proteins for a catalyst that can neutralize toxic cyanide or break down plastics, finding a well-formed metal center is gold. But if you simply tell your computer to look for a Zinc atom surrounded by four amino acids in a neat four-corner pyramid, you walk straight into an evolutionary mirage: half of your top hits turn out to be completely dead!",
+    "Why would a perfectly shaped Zinc pyramid be chemically dead? Because cells also use Zinc as structural rivets—called Zinc fingers—to hold protein folds together! In a structural Zinc finger, four cysteine sidechains lock onto all four corners of the Zinc atom permanently. Even though its pyramid geometry is flawless, there is zero room for a target molecule to squeeze in! Meanwhile, when we try to match our enzyme to a chemical reaction, two more traps appear: big unreactive carbon rings drown out the one bond that actually breaks, and AI models frequently hallucinate high reaction speeds when tested on unfamiliar synthetic molecules.",
+    "Here is how we solve all three traps using simple geometry and reaction subtraction. First, on the metal ion, we check three physical rules from Metal Mers and dEVA: the bond lengths must add up to the metal's plus-two charge, the corners must match an ideal 3D polyhedron, and crucial to catalysis, when the temporary water molecule steps aside, it must leave a wide-open entrance cone of at least 80 degrees! An active three-histidine Zinc catalyst opens a 97.3-degree cone for the substrate, whereas a closed four-cysteine Zinc finger is trapped at 65.4 degrees and rejected immediately.",
+    "Watch our 3D comparison stage on the soda-lake chameleon enzyme M0AE48. In its front catalytic pocket, Histidines 58, 60, and 198 plus Aspartate 118 cradle the catalytic Zinc ion with a bond valence sum of 1.97 and a 97.3-degree open substrate cone, ready to channel intermediates straight to its partner Rhodanese domain 18.4 Angstroms away. All of that 3D coordination geometry packs into a 128-byte inline database record that audits 5.34 million metal sites per second!",
+    "Second, to match the chemical reaction itself without getting fooled by background rings or AI hallucinations, we build a Condensed Graph of Reaction inside a 96-byte PGRX record. By subtracting the reactant's bonds from the product's bonds, unchanged rings cancel to zero and only the broken and newly formed bonds remain in a 256-bit sketch. Right beside it, we sum the squared distance across 16 balanced axes to check if the query sits inside our trusted training zone—verifying real mechanisms at 7.05 million pairs per second while rejecting wild out-of-distribution hallucinations. Explore these 3D metalloenzymes live right now at ideia dot me!"
+  ]
+}
