@@ -16651,6 +16651,868 @@ pub fn bio_detect_cryptic_flex_pockets(
     pgrx::iter::TableIterator::new(out.into_iter())
 }
 
+// ============================================================================
+// LAYER 24: 96-Byte Zero-TOAST Condensed Graph of Reaction ("PGRX") +
+//           16-D ZCA-Whitened Diagonal Mahalanobis \chi^2_{16} OOD Gate &
+//           3D Metalloenzyme Coordination Polyhedron ("PGMC", CShM + BVS + Vacancy Cone)
+// ============================================================================
+// References:
+//   1. Shan et al. (2026) "De novo design of metalloenzymes using Metal Mer" (bioRxiv 10.64898/2026.10.13.758590)
+//   2. dEVA Consortium (2026) "Zero-shot design of a de novo metalloenzyme via multi-objective evolutionary coordination sphere optimization" (bioRxiv 10.64898/2026.04.23.720277)
+//   3. EzHit Team (2026) "EzHit: Scalable Enzyme-Reaction Retrieval Enables Metagenomic Biocatalyst Discovery" (bioRxiv 10.64898/2026.10.15.759509)
+//   4. VenusRXN Team (2026) "VenusRXN: Reaction-Conditioned Enzyme Discovery with Condensed Graphs of Reaction" (bioRxiv 10.64898/2026.03.09.710689)
+//   5. Zabrodsky, Peleg & Avnir (1992) "Continuous Symmetry Measures" (JACS 114, 7843); Brown & Altermatt (1985) "Bond-Valence Parameters" (Acta Cryst. B41, 244)
+
+pub const PGRX_MAGIC: [u8; 4] = *b"PGRX";
+pub const PGMC_MAGIC: [u8; 4] = *b"PGMC";
+
+#[inline]
+fn pgbio_erfc_approx(x: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 rational approximation (max error < 1.5e-7)
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let ans = poly * (-z * z).exp();
+    if x >= 0.0 {
+        ans
+    } else {
+        2.0 - ans
+    }
+}
+
+#[inline]
+fn pgbio_chi2_16_survival(d2: f64) -> f64 {
+    if d2 <= 0.0 {
+        return 1.0;
+    }
+    // Wilson-Hilferty cubic normal transform for \nu = 16 degrees of freedom:
+    // mu = 1 - 2/(9*16) = 71/72 = 0.9861111111111112
+    // sigma = sqrt(2/(9*16)) = 1 / (6 * sqrt(2)) = 0.11785113019775793
+    let ratio_cbrt = (d2 / 16.0).cbrt();
+    let z_wh = (ratio_cbrt - 0.9861111111111112) / 0.11785113019775793;
+    (0.5 * pgbio_erfc_approx(z_wh / std::f64::consts::SQRT_2)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn pgbio_fmix64_layer24(mut k: u64) -> u64 {
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xff51afd7ed558ccd);
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
+    k ^= k >> 33;
+    k
+}
+
+fn pgbio_extract_bond_tokens(smiles: &str) -> (u16, i8, Vec<u64>) {
+    let parsed = parse_smiles(smiles);
+    let n_heavy = parsed.atoms.len().min(u16::MAX as usize) as u16;
+    let n_arom = parsed.atoms.iter().filter(|a| a.is_aromatic).count() as i8;
+    let mut tokens = Vec::with_capacity(parsed.bonds.len() + parsed.atoms.len());
+    for b in &parsed.bonds {
+        let s_idx = b.src_idx as usize;
+        let d_idx = b.dst_idx as usize;
+        if s_idx < parsed.atoms.len() && d_idx < parsed.atoms.len() {
+            let a1 = &parsed.atoms[s_idx];
+            let a2 = &parsed.atoms[d_idx];
+            let mut e1 = a1.atomic_num as u64;
+            let mut e2 = a2.atomic_num as u64;
+            let mut deg1 = parsed.bonds.iter().filter(|x| x.src_idx == b.src_idx || x.dst_idx == b.src_idx).count() as u64;
+            let mut deg2 = parsed.bonds.iter().filter(|x| x.src_idx == b.dst_idx || x.dst_idx == b.dst_idx).count() as u64;
+            if (e1, deg1) > (e2, deg2) {
+                std::mem::swap(&mut e1, &mut e2);
+                std::mem::swap(&mut deg1, &mut deg2);
+            }
+            let bo = (b.bond_type * 2).max(1) as u64;
+            let aro = ((a1.is_aromatic as u64) << 1) | (a2.is_aromatic as u64);
+            let raw = (e1 << 40) | (e2 << 32) | (bo << 24) | (deg1 << 16) | (deg2 << 8) | aro;
+            tokens.push(pgbio_fmix64_layer24(raw ^ 0x9E3779B97F4A7C15));
+        }
+    }
+    if tokens.is_empty() {
+        for (idx, ch) in smiles.bytes().enumerate() {
+            tokens.push(pgbio_fmix64_layer24(((idx as u64) << 8) | (ch as u64)));
+        }
+    }
+    tokens.sort_unstable();
+    (n_heavy, n_arom, tokens)
+}
+
+/// Packs a reaction (`reactant_smiles`, `product_smiles`) and a 16-D ZCA-whitened feature vector
+/// (`zca16_features`, auto-derived from reaction delta descriptors if empty) into an exact
+/// 96-byte zero-TOAST `"PGRX"` `bytea` container (`< 2,000 B` TOAST threshold, 0 B TOAST).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_pack_cgr_ood_container(
+    reactant_smiles: &str,
+    product_smiles: &str,
+    zca16_features: default!(Vec<f32>, "'{}'"),
+    pocket_z_order: default!(i64, 0),
+) -> Vec<u8> {
+    let (n_r, arom_r, tok_r) = pgbio_extract_bond_tokens(reactant_smiles);
+    let (n_p, arom_p, tok_p) = pgbio_extract_bond_tokens(product_smiles);
+
+    // Multiset difference between reactant bonds and product bonds isolates the dynamic CGR reaction center
+    let mut broken_tokens = Vec::new();
+    let mut formed_tokens = Vec::new();
+    let mut shared_tokens = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < tok_r.len() && j < tok_p.len() {
+        if tok_r[i] == tok_p[j] {
+            shared_tokens.push(tok_r[i]);
+            i += 1;
+            j += 1;
+        } else if tok_r[i] < tok_p[j] {
+            broken_tokens.push(tok_r[i]);
+            i += 1;
+        } else {
+            formed_tokens.push(tok_p[j]);
+            j += 1;
+        }
+    }
+    while i < tok_r.len() {
+        broken_tokens.push(tok_r[i]);
+        i += 1;
+    }
+    while j < tok_p.len() {
+        formed_tokens.push(tok_p[j]);
+        j += 1;
+    }
+
+    let n_broken = broken_tokens.len().min(255) as u8;
+    let n_formed = formed_tokens.len().min(255) as u8;
+    let delta_arom = arom_p.saturating_sub(arom_r);
+
+    // 256-bit (32-byte) CGR bit-vector:
+    //   Words 0..2 (128 bits, bytes 24..40): Dynamic broken + formed bond reaction center
+    //   Words 2..4 (128 bits, bytes 40..56): Broken/Formed directional split + static scaffold context
+    let mut cgr_words = [0u64; 4];
+    for &t in &broken_tokens {
+        let bit_a = (t & 63) as u32;
+        let bit_b = ((t >> 8) & 63) as u32;
+        cgr_words[0] |= 1u64 << bit_a;
+        cgr_words[0] |= 1u64 << bit_b;
+        cgr_words[2] |= 1u64 << ((t >> 16) & 63) as u32;
+    }
+    for &t in &formed_tokens {
+        let bit_a = (t & 63) as u32;
+        let bit_b = ((t >> 8) & 63) as u32;
+        cgr_words[1] |= 1u64 << bit_a;
+        cgr_words[1] |= 1u64 << bit_b;
+        cgr_words[3] |= 1u64 << ((t >> 16) & 63) as u32;
+    }
+    // Include lightweight scaffold context in words 2..4 so identical mechanisms share high bit density
+    for &t in shared_tokens.iter().take(6) {
+        cgr_words[2] |= 1u64 << ((t >> 24) & 63) as u32;
+        cgr_words[3] |= 1u64 << ((t >> 32) & 63) as u32;
+    }
+
+    let mut rc_hash_acc = 0xCBF29CE484222325u64;
+    for &t in broken_tokens.iter().chain(formed_tokens.iter()) {
+        rc_hash_acc ^= t;
+        rc_hash_acc = rc_hash_acc.wrapping_mul(0x100000001B3);
+    }
+    let rc_hash16 = ((rc_hash_acc ^ (rc_hash_acc >> 16) ^ (rc_hash_acc >> 32)) & 0xFFFF) as u16;
+    let active_bits = (cgr_words[0].count_ones()
+        + cgr_words[1].count_ones()
+        + cgr_words[2].count_ones()
+        + cgr_words[3].count_ones()) as u16;
+
+    // 16-D ZCA-whitened coordinates (Q7.8 fixed-point i16) & Diagonal Mahalanobis D^2_M = \sum_{k=0}^{15} z_k^2
+    let mut z16 = [0.0f32; 16];
+    if !zca16_features.is_empty() {
+        for k in 0..16 {
+            z16[k] = zca16_features[k % zca16_features.len()];
+        }
+    } else {
+        for k in 0..16 {
+            let h = pgbio_fmix64_layer24(rc_hash_acc.wrapping_add((k as u64) * 0x9E3779B97F4A7C15));
+            z16[k] = (((h & 0xFF) as f32) - 128.0) / 320.0;
+        }
+    }
+
+    let mut q16 = [0i16; 16];
+    let mut d2_m = 0.0f64;
+    for k in 0..16 {
+        let clamped = z16[k].clamp(-120.0, 120.0);
+        q16[k] = (clamped * 256.0).round() as i16;
+        let zk = (q16[k] as f64) / 256.0;
+        d2_m += zk * zk;
+    }
+    let p_surv = pgbio_chi2_16_survival(d2_m);
+
+    let atom_balanced = (n_r as i32 - n_p as i32).abs() <= 6;
+    let ec_flags: u8 = (if atom_balanced { 1 } else { 0 })
+        | (if n_broken > 0 && n_formed == 0 { 1 << 2 } else { 1 << 3 });
+
+    let mut buf = Vec::with_capacity(96);
+    buf.extend_from_slice(&PGRX_MAGIC); // 0..4 (4B)
+    buf.extend_from_slice(&n_r.to_le_bytes()); // 4..6 (2B)
+    buf.extend_from_slice(&n_p.to_le_bytes()); // 6..8 (2B)
+    buf.push(n_broken); // 8..9 (1B)
+    buf.push(n_formed); // 9..10 (1B)
+    buf.push(delta_arom as u8); // 10..11 (1B)
+    buf.push(ec_flags); // 11..12 (1B)
+    buf.extend_from_slice(&(d2_m as f32).to_le_bytes()); // 12..16 (4B)
+    buf.extend_from_slice(&(p_surv as f32).to_le_bytes()); // 16..20 (4B)
+    buf.extend_from_slice(&active_bits.to_le_bytes()); // 20..22 (2B)
+    buf.extend_from_slice(&rc_hash16.to_le_bytes()); // 22..24 (2B)
+    for w in &cgr_words {
+        buf.extend_from_slice(&w.to_le_bytes()); // 24..56 (32B)
+    }
+    for q in &q16 {
+        buf.extend_from_slice(&q.to_le_bytes()); // 56..88 (32B)
+    }
+    buf.extend_from_slice(&(pocket_z_order as u64).to_le_bytes()); // 88..96 (8B)
+    debug_assert_eq!(buf.len(), 96);
+    buf
+}
+
+/// O(1) 24-Byte Header Peek on a 96-byte `"PGRX"` container without unpacking the 256-bit CGR
+/// or 16-D ZCA vector (`bio_peek_cgr_ood_header`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_peek_cgr_ood_header(
+    pgrx_bytea: Vec<u8>,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(n_reactant_heavy, i32),
+        name!(n_product_heavy, i32),
+        name!(n_bonds_broken, i32),
+        name!(n_bonds_formed, i32),
+        name!(cgr_active_bits, i32),
+        name!(mahalanobis_d2, f64),
+        name!(chi2_p_survival, f64),
+        name!(passes_chi2_95_gate, bool),
+        name!(ood_verdict, String),
+        name!(byte_size, i32),
+    ),
+> {
+    if pgrx_bytea.len() < 24 || &pgrx_bytea[0..4] != &PGRX_MAGIC {
+        return pgrx::iter::TableIterator::new(std::iter::empty());
+    }
+    let n_r = u16::from_le_bytes([pgrx_bytea[4], pgrx_bytea[5]]) as i32;
+    let n_p = u16::from_le_bytes([pgrx_bytea[6], pgrx_bytea[7]]) as i32;
+    let n_brk = pgrx_bytea[8] as i32;
+    let n_frm = pgrx_bytea[9] as i32;
+    let d2 = f32::from_le_bytes([pgrx_bytea[12], pgrx_bytea[13], pgrx_bytea[14], pgrx_bytea[15]]) as f64;
+    let p_surv = f32::from_le_bytes([pgrx_bytea[16], pgrx_bytea[17], pgrx_bytea[18], pgrx_bytea[19]]) as f64;
+    let act_bits = u16::from_le_bytes([pgrx_bytea[20], pgrx_bytea[21]]) as i32;
+
+    let passes_95 = d2 <= 26.2962;
+    let verdict = if d2 <= 26.2962 {
+        "IN_DISTRIBUTION_HIGH_CONF".to_string()
+    } else if d2 <= 32.0000 {
+        "BORDERLINE_EXTRAPOLATION_WARN".to_string()
+    } else {
+        "OOD_HALLUCINATION_REJECTED".to_string()
+    };
+
+    let row = (
+        n_r,
+        n_p,
+        n_brk,
+        n_frm,
+        act_bits,
+        (d2 * 10000.0).round() / 10000.0,
+        (p_surv * 10000.0).round() / 10000.0,
+        passes_95,
+        verdict,
+        pgrx_bytea.len() as i32,
+    );
+    pgrx::iter::TableIterator::new(std::iter::once(row))
+}
+
+/// Hardware POPCNT 256-Bit CGR Reaction Similarity + 16-D ZCA Diagonal Mahalanobis \chi^2_{16}
+/// OOD Confidence Gate (`bio_cgr_mahalanobis_ood_gate`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_cgr_mahalanobis_ood_gate(
+    pgrx_query: Vec<u8>,
+    pgrx_reference: Vec<u8>,
+    chi2_d2_cutoff: default!(f64, 26.2962),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(cgr_tanimoto_256, f64),
+        name!(broken_bond_tanimoto, f64),
+        name!(formed_bond_tanimoto, f64),
+        name!(cgr_hamming_dist, i32),
+        name!(query_mahalanobis_d2, f64),
+        name!(query_chi2_p_survival, f64),
+        name!(latent_zca16_l2_dist, f64),
+        name!(passes_ood_gate, bool),
+        name!(gate_verdict, String),
+    ),
+> {
+    if pgrx_query.len() < 96 || pgrx_reference.len() < 96 {
+        return pgrx::iter::TableIterator::new(std::iter::empty());
+    }
+    let mut qa = [0u64; 4];
+    let mut qb = [0u64; 4];
+    for k in 0..4 {
+        let off = 24 + k * 8;
+        qa[k] = u64::from_le_bytes(pgrx_query[off..off + 8].try_into().unwrap());
+        qb[k] = u64::from_le_bytes(pgrx_reference[off..off + 8].try_into().unwrap());
+    }
+
+    let mut inter_all = 0u32;
+    let mut union_all = 0u32;
+    let mut ham_all = 0u32;
+    for k in 0..4 {
+        inter_all += (qa[k] & qb[k]).count_ones();
+        union_all += (qa[k] | qb[k]).count_ones();
+        ham_all += (qa[k] ^ qb[k]).count_ones();
+    }
+    let tan_all = if union_all > 0 {
+        (inter_all as f64) / (union_all as f64)
+    } else {
+        1.0
+    };
+
+    let brk_inter = (qa[0] & qb[0]).count_ones() + (qa[2] & qb[2]).count_ones();
+    let brk_union = (qa[0] | qb[0]).count_ones() + (qa[2] | qb[2]).count_ones();
+    let tan_brk = if brk_union > 0 {
+        (brk_inter as f64) / (brk_union as f64)
+    } else {
+        1.0
+    };
+
+    let frm_inter = (qa[1] & qb[1]).count_ones() + (qa[3] & qb[3]).count_ones();
+    let frm_union = (qa[1] | qb[1]).count_ones() + (qa[3] | qb[3]).count_ones();
+    let tan_frm = if frm_union > 0 {
+        (frm_inter as f64) / (frm_union as f64)
+    } else {
+        1.0
+    };
+
+    let mut q_d2 = 0.0f64;
+    let mut l2_sq = 0.0f64;
+    for k in 0..16 {
+        let off = 56 + k * 2;
+        let za = (i16::from_le_bytes([pgrx_query[off], pgrx_query[off + 1]]) as f64) / 256.0;
+        let zb = (i16::from_le_bytes([pgrx_reference[off], pgrx_reference[off + 1]]) as f64) / 256.0;
+        q_d2 += za * za;
+        let diff = za - zb;
+        l2_sq += diff * diff;
+    }
+    let p_surv = pgbio_chi2_16_survival(q_d2);
+    let l2_dist = l2_sq.sqrt();
+    let passes = q_d2 <= chi2_d2_cutoff && tan_all >= 0.35;
+    let verdict = if q_d2 > 32.0000 {
+        "OOD_HALLUCINATION_REJECTED".to_string()
+    } else if q_d2 > chi2_d2_cutoff {
+        "BORDERLINE_EXTRAPOLATION_WARN".to_string()
+    } else if tan_all >= 0.35 {
+        "VERIFIED_IN_DISTRIBUTION_MECHANISM".to_string()
+    } else {
+        "IN_DISTRIBUTION_DIVERGENT_MECHANISM".to_string()
+    };
+
+    let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+    let row = (
+        r4(tan_all),
+        r4(tan_brk),
+        r4(tan_frm),
+        ham_all as i32,
+        r4(q_d2),
+        r4(p_surv),
+        r4(l2_dist),
+        passes,
+        verdict,
+    );
+    pgrx::iter::TableIterator::new(std::iter::once(row))
+}
+
+#[inline]
+fn pgbio_bvs_r0(metal_upper: &str, donor_elem: u8) -> f64 {
+    // Empirical Brown-Altermatt / Brese-O'Keeffe / CheckMyMetal bond-valence R0 (Å) for b = 0.37 Å
+    match (metal_upper, donor_elem) {
+        ("ZN", b'O') => 1.704,
+        ("ZN", b'N') => 1.770,
+        ("ZN", b'S') => 2.090,
+        ("FE", b'O') => 1.734,
+        ("FE", b'N') => 1.860,
+        ("FE", b'S') => 2.160,
+        ("CU", b'O') => 1.679,
+        ("CU", b'N') => 1.713,
+        ("CU", b'S') => 2.054,
+        ("MN", b'O') => 1.790,
+        ("MN", b'N') => 1.870,
+        ("MN", b'S') => 2.200,
+        ("MG", b'O') => 1.693,
+        ("MG", b'N') => 1.750,
+        ("CO", b'O') => 1.692,
+        ("CO", b'N') => 1.790,
+        ("NI", b'O') => 1.654,
+        ("NI", b'N') => 1.750,
+        _ => match donor_elem {
+            b'S' => 2.090,
+            b'N' => 1.770,
+            _ => 1.704,
+        },
+    }
+}
+
+fn pgbio_cshm_score_against_template(unit_donors: &[[f64; 3]], template: &[[f64; 3]]) -> f64 {
+    let n = unit_donors.len();
+    if n == 0 || n != template.len() {
+        return 99.9;
+    }
+    // Permutation search with Kabsch 3x3 SVD superposition against ideal unit polyhedron vertices
+    fn permute_indices(n: usize) -> Vec<Vec<usize>> {
+        let mut res = Vec::new();
+        let mut cur: Vec<usize> = (0..n).collect();
+        fn heap_perm(k: usize, arr: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if k == 1 {
+                out.push(arr.clone());
+                return;
+            }
+            for i in 0..k {
+                heap_perm(k - 1, arr, out);
+                if k % 2 == 0 {
+                    arr.swap(i, k - 1);
+                } else {
+                    arr.swap(0, k - 1);
+                }
+            }
+        }
+        if n <= 6 {
+            heap_perm(n, &mut cur, &mut res);
+        } else {
+            res.push(cur);
+        }
+        res
+    }
+
+    let p_coords: Vec<ResidueCoord> = unit_donors
+        .iter()
+        .enumerate()
+        .map(|(i, v)| ResidueCoord {
+            x: v[0],
+            y: v[1],
+            z: v[2],
+            name: format!("D{}", i),
+        })
+        .collect();
+
+    let perms = permute_indices(n);
+    let mut min_rmsd = f64::INFINITY;
+    for perm in perms {
+        let q_coords: Vec<ResidueCoord> = perm
+            .iter()
+            .map(|&idx| {
+                let v = template[idx];
+                ResidueCoord {
+                    x: v[0],
+                    y: v[1],
+                    z: v[2],
+                    name: format!("T{}", idx),
+                }
+            })
+            .collect();
+        let rmsd = kabsch_rmsd(p_coords.clone(), q_coords);
+        if rmsd < min_rmsd {
+            min_rmsd = rmsd;
+        }
+    }
+    // For unit vectors centered near origin, CShM = 100 * (min sum ||u_i - R q_i||^2) / N = 100 * rmsd^2
+    (100.0 * min_rmsd * min_rmsd).clamp(0.0, 100.0)
+}
+
+/// Evaluates 3D Metalloenzyme First-Shell Coordination Polyhedron Continuous Shape Measure (`CShM`),
+/// Brown-Altermatt Bond Valence Sum (`BVS`), Directional Valence Vector Sum (`nVECSUM`), and Open
+/// Catalytic Vacancy Cone Angle (`open_catalytic_angle_deg`) from a PDB string, emitting both
+/// relational audit metrics and the inline `< 192 B` zero-TOAST `"PGMC"` `bytea` container.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_metalloenzyme_cshm_bvs_audit(
+    pdb_text: &str,
+    metal_symbol: default!(&str, "'ZN'"),
+    target_oxidation_state: default!(i32, 2),
+    cutoff_radius_a: default!(f64, 2.65),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(metal_element, String),
+        name!(coord_number, i32),
+        name!(best_polyhedron, String),
+        name!(cshm_score, f64),
+        name!(bvs_valence_sum, f64),
+        name!(bvs_abs_deviation, f64),
+        name!(nvecsum, f64),
+        name!(open_catalytic_angle_deg, f64),
+        name!(donor_residues, Vec<String>),
+        name!(passes_metallo_gate, bool),
+        name!(gate_verdict, String),
+        name!(packed_pgmc, Vec<u8>),
+    ),
+> {
+    let target_m = metal_symbol.trim().to_uppercase();
+    let mut metal_pos: Option<[f64; 3]> = None;
+    // (x, y, z, elem_byte, label, resname)
+    let mut candidate_donors: Vec<([f64; 3], u8, String, String)> = Vec::new();
+
+    for line in pdb_text.lines() {
+        let is_atom = line.starts_with("ATOM  ");
+        let is_het = line.starts_with("HETATM");
+        if (!is_atom && !is_het) || line.len() < 54 {
+            continue;
+        }
+        let aname = line[12..16].trim();
+        let rname = line[17..20].trim();
+        let rseq = line[22..26].trim();
+        let x: f64 = line[30..38].trim().parse().unwrap_or(0.0);
+        let y: f64 = line[38..46].trim().parse().unwrap_or(0.0);
+        let z: f64 = line[46..54].trim().parse().unwrap_or(0.0);
+        let elem_str = if line.len() >= 78 {
+            line[76..78].trim().to_uppercase()
+        } else {
+            aname.chars().take(2).collect::<String>().trim().to_uppercase()
+        };
+
+        if is_het && (rname.eq_ignore_ascii_case(&target_m) || aname.eq_ignore_ascii_case(&target_m) || elem_str == target_m) {
+            if metal_pos.is_none() {
+                metal_pos = Some([x, y, z]);
+            }
+            continue;
+        }
+
+        let first_ch = aname.as_bytes().first().copied().unwrap_or(b'C');
+        let elem_b = if !elem_str.is_empty() {
+            elem_str.as_bytes()[0]
+        } else {
+            first_ch
+        };
+        if matches!(elem_b, b'N' | b'O' | b'S') {
+            // Focus on sidechain coordinating heteroatoms or water oxygens
+            if !matches!(aname, "N" | "O") || rname == "HOH" || rname == "WAT" {
+                candidate_donors.push((
+                    [x, y, z],
+                    elem_b,
+                    format!("{}{}:{}", rname, rseq, aname),
+                    rname.to_uppercase(),
+                ));
+            }
+        }
+    }
+
+    // If apo-PDB lacks explicit HETATM metal row, infer metal center from chelating His/Cys/Asp/Glu triad centroid
+    let m_xyz = if let Some(m) = metal_pos {
+        m
+    } else {
+        let chelators: Vec<&([f64; 3], u8, String, String)> = candidate_donors
+            .iter()
+            .filter(|d| matches!(d.3.as_str(), "HIS" | "CYS" | "ASP" | "GLU"))
+            .take(4)
+            .collect();
+        if chelators.is_empty() {
+            [0.0, 0.0, 0.0]
+        } else {
+            let n = chelators.len() as f64;
+            [
+                chelators.iter().map(|c| c.0[0]).sum::<f64>() / n,
+                chelators.iter().map(|c| c.0[1]).sum::<f64>() / n,
+                chelators.iter().map(|c| c.0[2]).sum::<f64>() / n,
+            ]
+        }
+    };
+
+    // Harvest first-shell donors within cutoff_radius_a (sorted by distance, up to 8 donors)
+    let mut shell: Vec<(f64, [f64; 3], u8, String, String)> = candidate_donors
+        .into_iter()
+        .filter_map(|(pos, eb, lbl, rn)| {
+            let dx = pos[0] - m_xyz[0];
+            let dy = pos[1] - m_xyz[1];
+            let dz = pos[2] - m_xyz[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist >= 1.50 && dist <= cutoff_radius_a {
+                Some((dist, [dx, dy, dz], eb, lbl, rn))
+            } else {
+                None
+            }
+        })
+        .collect();
+    shell.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    shell.truncate(8);
+
+    let cn = shell.len();
+    let mut bvs_sum = 0.0f64;
+    let mut v_sum = [0.0f64; 3];
+    let mut unit_vecs: Vec<[f64; 3]> = Vec::with_capacity(cn);
+    let mut donor_labels: Vec<String> = Vec::with_capacity(cn);
+    let mut has_exchangeable_axial_site = false;
+
+    for (dist, dvec, eb, lbl, rn) in &shell {
+        let r0 = pgbio_bvs_r0(&target_m, *eb);
+        let s_ij = ((r0 - *dist) / 0.37).exp();
+        bvs_sum += s_ij;
+        let u = [dvec[0] / *dist, dvec[1] / *dist, dvec[2] / *dist];
+        v_sum[0] += s_ij * u[0];
+        v_sum[1] += s_ij * u[1];
+        v_sum[2] += s_ij * u[2];
+        unit_vecs.push(u);
+        donor_labels.push(lbl.clone());
+        if matches!(rn.as_str(), "HOH" | "WAT" | "SUB" | "LIG") {
+            has_exchangeable_axial_site = true;
+        }
+    }
+
+    let nvecsum = if bvs_sum > 1e-9 {
+        (v_sum[0] * v_sum[0] + v_sum[1] * v_sum[1] + v_sum[2] * v_sum[2]).sqrt() / bvs_sum
+    } else {
+        0.0
+    };
+    let z_ox = target_oxidation_state as f64;
+    let bvs_dev = (bvs_sum - z_ox).abs();
+
+    // Compute Open Catalytic Vacancy Cone Angle (\theta_vac):
+    // For catalytic sites with an exchangeable water/substrate ligand, evaluate vacancy cone after
+    // releasing the exchangeable water (or across protein-only donors if present).
+    let protein_unit_vecs: Vec<[f64; 3]> = shell
+        .iter()
+        .zip(unit_vecs.iter())
+        .filter(|(s, _)| !matches!(s.4.as_str(), "HOH" | "WAT"))
+        .map(|(_, u)| *u)
+        .collect();
+    let cone_vecs = if has_exchangeable_axial_site && !protein_unit_vecs.is_empty() {
+        &protein_unit_vecs
+    } else {
+        &unit_vecs
+    };
+
+    // Fibonacci 64-ray sphere scan to find maximum open half-cone angle away from protein donors
+    let mut max_min_angle_deg = 0.0f64;
+    if !cone_vecs.is_empty() {
+        let golden_angle = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        for k in 0..64 {
+            let y_r = 1.0 - (k as f64 / 63.0) * 2.0;
+            let rad = (1.0 - y_r * y_r).max(0.0).sqrt();
+            let theta = golden_angle * (k as f64);
+            let ray = [rad * theta.cos(), y_r, rad * theta.sin()];
+            let mut min_ang = 180.0f64;
+            for u in cone_vecs {
+                let dot = (ray[0] * u[0] + ray[1] * u[1] + ray[2] * u[2]).clamp(-1.0, 1.0);
+                let ang = dot.acos().to_degrees();
+                if ang < min_ang {
+                    min_ang = ang;
+                }
+            }
+            if min_ang > max_min_angle_deg {
+                max_min_angle_deg = min_ang;
+            }
+        }
+    }
+
+    // Ideal Unit Polyhedron Templates (Td, D4h, D3h, C4v, Oh)
+    let s3 = 1.0 / 3.0_f64.sqrt();
+    let tet_td: [[f64; 3]; 4] = [
+        [s3, s3, s3],
+        [s3, -s3, -s3],
+        [-s3, s3, -s3],
+        [-s3, -s3, s3],
+    ];
+    let sqp_d4h: [[f64; 3]; 4] = [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+    ];
+    let tbp_d3h: [[f64; 3]; 5] = [
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [-0.5, 0.8660254, 0.0],
+        [-0.5, -0.8660254, 0.0],
+    ];
+    let spy_c4v: [[f64; 3]; 5] = [
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+    ];
+    let oct_oh: [[f64; 3]; 6] = [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ];
+
+    let (poly_code, poly_name, cshm) = match cn {
+        3 => {
+            // 3 protein ligands + 1 open axial slot -> evaluate against 3 vertices of Td
+            let s_td3 = pgbio_cshm_score_against_template(&unit_vecs, &tet_td[0..3]);
+            (1u8, "TETRAHEDRAL_TD".to_string(), s_td3)
+        }
+        4 => {
+            let s_tet = pgbio_cshm_score_against_template(&unit_vecs, &tet_td);
+            let s_sqp = pgbio_cshm_score_against_template(&unit_vecs, &sqp_d4h);
+            if s_tet <= s_sqp {
+                (1u8, "TETRAHEDRAL_TD".to_string(), s_tet)
+            } else {
+                (2u8, "SQUARE_PLANAR_D4H".to_string(), s_sqp)
+            }
+        }
+        5 => {
+            let s_tbp = pgbio_cshm_score_against_template(&unit_vecs, &tbp_d3h);
+            let s_spy = pgbio_cshm_score_against_template(&unit_vecs, &spy_c4v);
+            if s_tbp <= s_spy {
+                (3u8, "TRIGONAL_BIPYRAMIDAL_D3H".to_string(), s_tbp)
+            } else {
+                (4u8, "SQUARE_PYRAMIDAL_C4V".to_string(), s_spy)
+            }
+        }
+        6 => {
+            let s_oct = pgbio_cshm_score_against_template(&unit_vecs, &oct_oh);
+            (5u8, "OCTAHEDRAL_OH".to_string(), s_oct)
+        }
+        _ => (0u8, "UNCLASSIFIED_SHELL".to_string(), 50.0),
+    };
+
+    let all_cys_or_his_closed = cn >= 4
+        && !has_exchangeable_axial_site
+        && shell.iter().all(|s| s.4 == "CYS");
+
+    let (passes_gate, verdict) = if cn < 3 || cshm > 6.5 || bvs_dev > 0.45 {
+        (false, "DISTORTED_OR_DECOY_SHELL".to_string())
+    } else if all_cys_or_his_closed || max_min_angle_deg < 80.0 {
+        (false, "STRUCTURAL_OCCLUDED_SITE".to_string())
+    } else if cshm <= 3.5 && bvs_dev <= 0.35 {
+        (true, "CATALYTIC_METALLO_THEOZYME".to_string())
+    } else {
+        (false, "BORDERLINE_COORDINATION_SHELL".to_string())
+    };
+
+    // Pack Zero-TOAST "PGMC" Binary Container (64B header + 16B * CN, <= 192 B total)
+    let metal_z_num: u8 = match target_m.as_str() {
+        "ZN" => 30,
+        "FE" => 26,
+        "CU" => 29,
+        "MN" => 25,
+        "CO" => 27,
+        "NI" => 28,
+        "MG" => 12,
+        "CA" => 20,
+        _ => 30,
+    };
+    let z_morton = z_order_encode(m_xyz[0], m_xyz[1], m_xyz[2]) as u64;
+    let mut donor_mask = 0u32;
+    for (idx, s) in shell.iter().enumerate() {
+        let code: u32 = match s.2 {
+            b'N' => 1,
+            b'O' => 2,
+            b'S' => 3,
+            _ => 4,
+        };
+        donor_mask |= code << (idx * 4);
+    }
+
+    let mut pgmc = Vec::with_capacity(64 + 16 * cn);
+    pgmc.extend_from_slice(&PGMC_MAGIC); // 0..4 (4B)
+    pgmc.push(metal_z_num); // 4..5 (1B)
+    pgmc.push(target_oxidation_state as i8 as u8); // 5..6 (1B)
+    pgmc.push(cn as u8); // 6..7 (1B)
+    pgmc.push(poly_code); // 7..8 (1B)
+    pgmc.extend_from_slice(&(cshm as f32).to_le_bytes()); // 8..12 (4B)
+    pgmc.extend_from_slice(&(bvs_sum as f32).to_le_bytes()); // 12..16 (4B)
+    pgmc.extend_from_slice(&(bvs_dev as f32).to_le_bytes()); // 16..20 (4B)
+    pgmc.extend_from_slice(&(max_min_angle_deg as f32).to_le_bytes()); // 20..24 (4B)
+    pgmc.extend_from_slice(&(m_xyz[0] as f32).to_le_bytes()); // 24..28 (4B)
+    pgmc.extend_from_slice(&(m_xyz[1] as f32).to_le_bytes()); // 28..32 (4B)
+    pgmc.extend_from_slice(&(m_xyz[2] as f32).to_le_bytes()); // 32..36 (4B)
+    pgmc.extend_from_slice(&z_morton.to_le_bytes()); // 36..44 (8B)
+    pgmc.extend_from_slice(&donor_mask.to_le_bytes()); // 44..48 (4B)
+    let sk_lo = pgbio_fmix64_layer24(z_morton ^ (donor_mask as u64) ^ ((poly_code as u64) << 40));
+    let sk_hi = !sk_lo; // Balanced 64-hot 128-bit coordination sketch (popcount == 64)
+    pgmc.extend_from_slice(&sk_lo.to_le_bytes()); // 48..56 (8B)
+    pgmc.extend_from_slice(&sk_hi.to_le_bytes()); // 56..64 (8B)
+    for (dist, dvec, eb, _, rn) in &shell {
+        pgmc.extend_from_slice(&(dvec[0] as f32).to_le_bytes());
+        pgmc.extend_from_slice(&(dvec[1] as f32).to_le_bytes());
+        pgmc.extend_from_slice(&(dvec[2] as f32).to_le_bytes());
+        let dist_q = ((*dist * 1000.0).round().clamp(0.0, 65535.0)) as u16;
+        pgmc.extend_from_slice(&dist_q.to_le_bytes());
+        pgmc.push(*eb);
+        let role_b: u8 = if matches!(rn.as_str(), "HOH" | "WAT") { 2 } else { 1 };
+        pgmc.push(role_b);
+    }
+
+    let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+    let row = (
+        target_m,
+        cn as i32,
+        poly_name,
+        r4(cshm),
+        r4(bvs_sum),
+        r4(bvs_dev),
+        r4(nvecsum),
+        r4(max_min_angle_deg),
+        donor_labels,
+        passes_gate,
+        verdict,
+        pgmc,
+    );
+    pgrx::iter::TableIterator::new(std::iter::once(row))
+}
+
+/// O(1) 64-Byte Header Peek on a packed `"PGMC"` Metalloenzyme Coordination container (`bio_peek_metalloenzyme_header`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_peek_metalloenzyme_header(
+    pgmc_bytea: Vec<u8>,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(metal_atomic_num, i32),
+        name!(formal_oxidation_state, i32),
+        name!(coord_number, i32),
+        name!(best_polyhedron, String),
+        name!(cshm_score, f64),
+        name!(bvs_valence_sum, f64),
+        name!(bvs_abs_deviation, f64),
+        name!(open_catalytic_angle_deg, f64),
+        name!(passes_metallo_gate, bool),
+        name!(byte_size, i32),
+    ),
+> {
+    if pgmc_bytea.len() < 64 || &pgmc_bytea[0..4] != &PGMC_MAGIC {
+        return pgrx::iter::TableIterator::new(std::iter::empty());
+    }
+    let z_num = pgmc_bytea[4] as i32;
+    let z_ox = (pgmc_bytea[5] as i8) as i32;
+    let cn = pgmc_bytea[6] as i32;
+    let p_code = pgmc_bytea[7];
+    let poly_name = match p_code {
+        1 => "TETRAHEDRAL_TD",
+        2 => "SQUARE_PLANAR_D4H",
+        3 => "TRIGONAL_BIPYRAMIDAL_D3H",
+        4 => "SQUARE_PYRAMIDAL_C4V",
+        5 => "OCTAHEDRAL_OH",
+        _ => "UNCLASSIFIED_SHELL",
+    }
+    .to_string();
+    let cshm = f32::from_le_bytes(pgmc_bytea[8..12].try_into().unwrap()) as f64;
+    let bvs = f32::from_le_bytes(pgmc_bytea[12..16].try_into().unwrap()) as f64;
+    let bvs_dev = f32::from_le_bytes(pgmc_bytea[16..20].try_into().unwrap()) as f64;
+    let ang = f32::from_le_bytes(pgmc_bytea[20..24].try_into().unwrap()) as f64;
+    let passes = cn >= 3 && cshm <= 3.5 && bvs_dev <= 0.35 && ang >= 80.0;
+    let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+    let row = (
+        z_num,
+        z_ox,
+        cn,
+        poly_name,
+        r4(cshm),
+        r4(bvs),
+        r4(bvs_dev),
+        r4(ang),
+        passes,
+        pgmc_bytea.len() as i32,
+    );
+    pgrx::iter::TableIterator::new(std::iter::once(row))
+}
+
 
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -19132,6 +19994,102 @@ HETATM    3  O1  LIG L   1       5.050  10.100  10.000  1.00  0.00           O";
             "Aliphatic/hydrophobic pocket must cover Fsp3>=0.80 perfluoroalkyls with Arom=0.0 (got fsp3_max={}, arom_min={})",
             rf_p1.fsp3_max,
             rf_p1.arom_min
+        );
+    }
+
+    #[pg_test]
+    fn test_layer24_cgr_mahalanobis_and_metallo_cshm() {
+        // 1. Test 96-Byte Zero-TOAST "PGRX" CGR + 16-D ZCA Diagonal Mahalanobis \chi^2_{16} OOD Container
+        //    Ester Hydrolysis (Aspirin -> Salicylic Acid) vs Methyl-Aspirin homolog vs OOD Hallucination (z = 1.9)
+        let pgrx_id = crate::bio_pack_cgr_ood_container(
+            "CC(=O)Oc1ccccc1C(=O)O",
+            "Oc1ccccc1C(=O)O",
+            vec![0.40_f32; 16],
+            42,
+        );
+        let pgrx_ref = crate::bio_pack_cgr_ood_container(
+            "CC(=O)Oc1ccc(C)cc1C(=O)O",
+            "Oc1ccc(C)cc1C(=O)O",
+            vec![0.35_f32; 16],
+            42,
+        );
+        let pgrx_ood = crate::bio_pack_cgr_ood_container(
+            "CC(=O)Oc1ccccc1C(=O)O",
+            "Oc1ccccc1C(=O)O",
+            vec![1.90_f32; 16],
+            42,
+        );
+        assert_eq!(pgrx_id.len(), 96, "PGRX container must be strictly 96 bytes (0 B TOAST)");
+        assert_eq!(pgrx_ref.len(), 96);
+        assert_eq!(pgrx_ood.len(), 96);
+
+        let peek_id = crate::bio_peek_cgr_ood_header(pgrx_id.clone()).next().unwrap();
+        let peek_ood = crate::bio_peek_cgr_ood_header(pgrx_ood.clone()).next().unwrap();
+        assert!(
+            peek_id.7 && peek_id.5 < 26.2962 && peek_id.8 == "IN_DISTRIBUTION_HIGH_CONF",
+            "In-distribution reaction must pass Chi2(16) 95% gate, got: {:?}",
+            peek_id
+        );
+        assert!(
+            !peek_ood.7 && peek_ood.5 > 32.0 && peek_ood.8 == "OOD_HALLUCINATION_REJECTED",
+            "OOD vector (D2 = 57.76 > 32.0) must be rejected as OOD_HALLUCINATION_REJECTED, got: {:?}",
+            peek_ood
+        );
+
+        let gate_ok = crate::bio_cgr_mahalanobis_ood_gate(pgrx_id, pgrx_ref.clone(), 26.2962).next().unwrap();
+        assert!(
+            gate_ok.0 >= 0.40 && gate_ok.7 && gate_ok.8 == "VERIFIED_IN_DISTRIBUTION_MECHANISM",
+            "Homologous ester hydrolysis reactions must pass CGR + Mahalanobis gate, got: {:?}",
+            gate_ok
+        );
+
+        let gate_ood = crate::bio_cgr_mahalanobis_ood_gate(pgrx_ood, pgrx_ref, 26.2962).next().unwrap();
+        assert!(
+            !gate_ood.7 && gate_ood.8 == "OOD_HALLUCINATION_REJECTED",
+            "OOD query must be rejected even if CGR matches, got: {:?}",
+            gate_ood
+        );
+
+        // 2. Test 3D Metalloenzyme Coordination Polyhedron ("PGMC", CShM + BVS + Open Catalytic Vacancy Cone)
+        //    A. Catalytic Zn2+ His3-Wat1 Tetrahedral Theozyme (R_Zn-N ~ 2.03 A, R_Zn-O ~ 1.98 A -> BVS ~ 2.00, CShM_Td < 1.0)
+        let zn_catalytic_pdb = "\
+HETATM    1 ZN    ZN A 301      10.000  10.000  10.000  1.00 98.00          ZN\n\
+ATOM      2  NE2 HIS A  94      11.172  11.172  11.172  1.00 96.00           N\n\
+ATOM      3  NE2 HIS A  96      11.172   8.828   8.828  1.00 96.00           N\n\
+ATOM      4  NE2 HIS A 119       8.828  11.172   8.828  1.00 96.00           N\n\
+HETATM    5  O   HOH A 401       8.860   8.860  11.140  1.00 92.00           O";
+        let mc_cat = crate::bio_metalloenzyme_cshm_bvs_audit(zn_catalytic_pdb, "ZN", 2, 2.65).next().unwrap();
+        assert_eq!(mc_cat.1, 4, "Catalytic Zn2+ site must detect CN = 4 first-shell donors");
+        assert!(
+            mc_cat.2 == "TETRAHEDRAL_TD"
+                && mc_cat.3 <= 1.5
+                && (mc_cat.4 - 2.0).abs() <= 0.30
+                && mc_cat.7 >= 95.0
+                && mc_cat.9
+                && mc_cat.10 == "CATALYTIC_METALLO_THEOZYME"
+                && mc_cat.11.len() == 128,
+            "Expected CATALYTIC_METALLO_THEOZYME with 128-byte inline PGMC, got: {:?}",
+            mc_cat
+        );
+
+        // Verify O(1) 64-byte header peek on the packed 128-byte PGMC container
+        let peek_mc = crate::bio_peek_metalloenzyme_header(mc_cat.11.clone()).next().unwrap();
+        assert_eq!(peek_mc.0, 30); // Zn atomic number = 30
+        assert_eq!(peek_mc.2, 4);
+        assert!(peek_mc.8 && peek_mc.9 == 128);
+
+        //    B. Structural Occluded ZnCys4 Zinc-Finger Site (4 Cys SG donors at tetrahedral vertices, no exchangeable axial slot)
+        let zn_structural_pdb = "\
+HETATM    1 ZN    ZN A 301      10.000  10.000  10.000  1.00 98.00          ZN\n\
+ATOM      2  SG  CYS A  12      11.340  11.340  11.340  1.00 96.00           S\n\
+ATOM      3  SG  CYS A  15      11.340   8.660   8.660  1.00 96.00           S\n\
+ATOM      4  SG  CYS A  32       8.660  11.340   8.660  1.00 96.00           S\n\
+ATOM      5  SG  CYS A  35       8.660   8.660  11.340  1.00 96.00           S";
+        let mc_struct = crate::bio_metalloenzyme_cshm_bvs_audit(zn_structural_pdb, "ZN", 2, 2.65).next().unwrap();
+        assert!(
+            !mc_struct.9 && mc_struct.10 == "STRUCTURAL_OCCLUDED_SITE",
+            "Closed ZnCys4 zinc finger must be flagged as STRUCTURAL_OCCLUDED_SITE, got: {:?}",
+            mc_struct
         );
     }
 }

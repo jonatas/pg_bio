@@ -309,6 +309,36 @@ class BioCrypticFlexPocket:
     fastscan_16b: bytes
 
 
+@dataclass
+class BioCgrOodGateResult:
+    cgr_tanimoto_256: float
+    broken_bond_tanimoto: float
+    formed_bond_tanimoto: float
+    cgr_hamming_dist: int
+    query_mahalanobis_d2: float
+    query_chi2_p_survival: float
+    latent_zca16_l2_dist: float
+    passes_ood_gate: bool
+    gate_verdict: str
+
+
+@dataclass
+class BioMetalloenzymeAudit:
+    metal_element: str
+    coord_number: int
+    best_polyhedron: str
+    cshm_score: float
+    bvs_valence_sum: float
+    bvs_abs_deviation: float
+    nvecsum: float
+    open_catalytic_angle_deg: float
+    donor_residues: List[str]
+    passes_metallo_gate: bool
+    gate_verdict: str
+    packed_pgmc: bytes
+
+
+
 
 
 

@@ -1,0 +1,57 @@
+{
+  "layer": "Layer 24: 3D Metalloenzyme Coordination Polyhedra (PGMC) & 96-Byte CGR + Mahalanobis Chi2(16) OOD Gate (PGRX)",
+  "pgrx_container_bytes": 96,
+  "pgmc_container_bytes_cn4": 128,
+  "cgr_mahalanobis_throughput_per_sec": 7046285.2,
+  "python_cgr_mahalanobis_per_sec": 174223.6,
+  "cgr_speedup_vs_python": 40.44,
+  "metallo_cshm_bvs_sites_per_sec": 5335469.1,
+  "in_distribution_gate": {
+    "cgr_tanimoto_256": 0.9091,
+    "broken_bond_tanimoto": 0.9333,
+    "formed_bond_tanimoto": 0.8571,
+    "cgr_hamming_dist": 2,
+    "query_mahalanobis_d2": 2.54,
+    "query_chi2_p_survival": 0.9999,
+    "latent_zca16_l2_dist": 0.1875,
+    "passes_ood_gate": true,
+    "gate_verdict": "VERIFIED_IN_DISTRIBUTION_MECHANISM"
+  },
+  "ood_hallucination_gate": {
+    "cgr_tanimoto_256": 0.9091,
+    "broken_bond_tanimoto": 0.9333,
+    "formed_bond_tanimoto": 0.8571,
+    "cgr_hamming_dist": 2,
+    "query_mahalanobis_d2": 57.665,
+    "query_chi2_p_survival": 0,
+    "latent_zca16_l2_dist": 6.1875,
+    "passes_ood_gate": false,
+    "gate_verdict": "OOD_HALLUCINATION_REJECTED"
+  },
+  "catalytic_zn_theozyme": {
+    "metal": "ZN",
+    "cn": 4,
+    "polyhedron": "TETRAHEDRAL_TD",
+    "cshm_score": 0.0,
+    "bvs_valence_sum": 1.9672,
+    "bvs_abs_deviation": 0.0328,
+    "nvecsum": 0.0071,
+    "open_catalytic_angle_deg": 97.2836,
+    "passes_gate": true,
+    "verdict": "CATALYTIC_METALLO_THEOZYME",
+    "pgmc_bytes": 128
+  },
+  "structural_zncys4_finger": {
+    "metal": "ZN",
+    "cn": 4,
+    "polyhedron": "TETRAHEDRAL_TD",
+    "cshm_score": 0.0,
+    "bvs_valence_sum": 2.1428,
+    "bvs_abs_deviation": 0.1428,
+    "nvecsum": 0.0,
+    "open_catalytic_angle_deg": 65.3815,
+    "passes_gate": false,
+    "verdict": "STRUCTURAL_OCCLUDED_SITE",
+    "pgmc_bytes": 128
+  }
+}
