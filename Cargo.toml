@@ -2,6 +2,9 @@
 name = "pg_bio"
 version = "0.0.0"
 edition = "2021"
+license = "PostgreSQL"
+description = "Bioinformatics primitives for PostgreSQL"
+repository = "https://github.com/jonatas/pg_bio"
 
 [lib]
 crate-type = ["cdylib", "lib"]

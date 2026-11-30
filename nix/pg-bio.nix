@@ -39,6 +39,7 @@
   meta = {
     description = "Bioinformatics primitives for PostgreSQL";
     homepage = "https://github.com/jonatas/pg_bio";
+    license = lib.licenses.postgresql;
     platforms = postgresql.meta.platforms;
   };
 }).overrideAttrs
