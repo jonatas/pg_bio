@@ -338,6 +338,24 @@ class BioMetalloenzymeAudit:
     packed_pgmc: bytes
 
 
+@dataclass
+class BioAllostericPathwayResult:
+    distal_pocket_rank: int
+    distal_pocket_id: str
+    ortho_to_distal_dist_a: float
+    pathway_hop_count: int
+    minimax_bottleneck_cap: float
+    bottleneck_residue: str
+    mean_pathway_frustration: float
+    distal_cryptic_score: float
+    allosteric_coupling_score: float
+    pathway_residues: List[str]
+    passes_allosteric_gate: bool
+    allosteric_verdict: str
+    packed_pgal: bytes
+
+
+
 
 
 

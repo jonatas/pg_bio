@@ -17513,6 +17513,711 @@ pub fn bio_peek_metalloenzyme_header(
     pgrx::iter::TableIterator::new(std::iter::once(row))
 }
 
+// ============================================================================
+// LAYER 25: Orthosterically-Conditioned Allosteric Contact-Graph Widest-Path
+//           Conductance (F_{1->k}), Local Energetic Frustration Pathways,
+//           Zero-TOAST "PGAL" Container & Thread-Local Header Memoization Cache
+// ============================================================================
+// References:
+//   1. Eccleston & Furnham (2025/2026) "Allosteric Site Prediction Using Protein Language Models and Orthosteric Conditioning" (bioRxiv 10.1101/2025.06.27.662060)
+//   2. Huang et al. (2025) "Allofusion: Allosteric Site Prediction Based on Language Models and Multi-Feature Fusion" (JCIM 10.1021/acs.jcim.5c01033)
+//   3. Beining et al. (2026) "FrustraMPNN: Proteome-scale analysis of deep mutational single-residue local energetic frustration" (bioRxiv 10.64898/2026.01.22.701012)
+//   4. Wang, Dokholyan et al. (2020) "Ohm: Mapping Allosteric Communications via Contact-Graph Perturbation Propagation" (Nature Communications 11, 2826)
+
+pub const PGAL_MAGIC: [u8; 4] = *b"PGAL";
+
+#[derive(Clone, Copy, Default)]
+struct PgBioHeaderCacheSlot {
+    key_hash: u64,
+    byte_len: i32,
+    magic: [u8; 4],
+    n_items: i32,
+    count_b: i32,
+    rank_c: i32,
+    m1: f64,
+    m2: f64,
+    m3: f64,
+    m4: f64,
+    m5: f64,
+    m6: f64,
+    passes: bool,
+}
+
+struct PgBioThreadHeaderCache {
+    slots: [PgBioHeaderCacheSlot; 16],
+    total_hits: i64,
+}
+
+impl Default for PgBioThreadHeaderCache {
+    fn default() -> Self {
+        Self {
+            slots: [PgBioHeaderCacheSlot::default(); 16],
+            total_hits: 0,
+        }
+    }
+}
+
+std::thread_local! {
+    static PGBIO_CONTAINER_PEEK_CACHE: std::cell::RefCell<PgBioThreadHeaderCache> =
+        std::cell::RefCell::new(PgBioThreadHeaderCache::default());
+}
+
+#[inline]
+fn pgbio_hash_container_header(bytes: &[u8]) -> u64 {
+    let take_n = bytes.len().min(64);
+    let mut h = 0xCBF29CE484222325u64 ^ (bytes.len() as u64);
+    for &b in &bytes[0..take_n] {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001B3);
+    }
+    pgbio_fmix64_layer24(h)
+}
+
+#[inline]
+fn pgbio_residue_frustration_index(resname: &str, h3di: f64, contact_deg: usize) -> f64 {
+    // FrustraMPNN-inspired single-residue mutational frustration index F_i^mut in [-2.0, +2.0]:
+    //   +Minimally frustrated core (F_i >= +0.35): buried hydrophobic / catalytic scaffold with low 3Di entropy
+    //   -Highly frustrated allosteric hinge (F_i <= -0.35): strained polar/charged/glycine-proline hinge with intermediate 3Di entropy
+    let burial_norm = ((contact_deg as f64) / 10.0).clamp(0.15, 1.35);
+    let strain_penalty = match resname {
+        "ASP" | "GLU" | "LYS" | "ARG" | "ASN" | "GLN" | "SER" | "PRO" | "GLY" => 0.52,
+        "HIS" | "CYS" | "TRP" | "TYR" => 0.18,
+        _ => -0.15,
+    };
+    (1.35 * (burial_norm - 1.45 * h3di) - strain_penalty).clamp(-2.0, 2.0)
+}
+
+#[inline]
+fn pgbio_allosteric_relay_boost(res_a: &str, res_b: &str) -> f64 {
+    let is_relay = |r: &str| {
+        matches!(
+            r,
+            "TRP" | "TYR" | "PHE" | "HIS" | "ASP" | "GLU" | "ARG" | "LYS" | "CYS" | "ASN" | "GLN"
+        )
+    };
+    match (is_relay(res_a), is_relay(res_b)) {
+        (true, true) => 1.12,
+        (true, false) | (false, true) => 1.02,
+        (false, false) => 0.94,
+    }
+}
+
+/// Solves orthosterically-conditioned allosteric contact-graph widest-path conductance (`F_{1->k}`)
+/// and local energetic frustration pathways from the rank-1 orthosteric catalytic pocket (`pk1`)
+/// to all distal candidate pockets (`pk2..pk5`), emitting relational audit metrics and an inline
+/// `<= 192 B` zero-TOAST `"PGAL"` binary container (`bio_allosteric_orthosteric_coupling`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_allosteric_orthosteric_coupling(
+    pdb_text: &str,
+    max_pockets: default!(i32, 5),
+    contact_cutoff_a: default!(f64, 8.5),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(distal_pocket_rank, i32),
+        name!(distal_pocket_id, String),
+        name!(ortho_to_distal_dist_a, f64),
+        name!(pathway_hop_count, i32),
+        name!(minimax_bottleneck_cap, f64),
+        name!(bottleneck_residue, String),
+        name!(mean_pathway_frustration, f64),
+        name!(distal_cryptic_score, f64),
+        name!(allosteric_coupling_score, f64),
+        name!(pathway_residues, Vec<String>),
+        name!(passes_allosteric_gate, bool),
+        name!(allosteric_verdict, String),
+        name!(packed_pgal, Vec<u8>),
+    ),
+> {
+    let max_p = max_pockets.clamp(2, 5);
+    let cutoff = contact_cutoff_a.clamp(5.5, 14.0);
+    let raw_pockets: Vec<_> = bio_detect_top_pockets(pdb_text, max_p).collect();
+    if raw_pockets.is_empty() {
+        return pgrx::iter::TableIterator::new(std::iter::empty());
+    }
+
+    // Extract C-alpha trace + per-residue 3Di conformational entropy trace
+    let (flex_trace, _) = pgbio_compute_residue_flex3di_trace(pdb_text, 1.0);
+    // Parse unique residues with 3D centroids and sequence numbers
+    let mut residues: Vec<(i32, String, [f64; 3], f64)> = Vec::new();
+    for line in pdb_text.lines() {
+        if !line.starts_with("ATOM  ") || line.len() < 54 {
+            continue;
+        }
+        let aname = line[12..16].trim();
+        if aname != "CA" {
+            continue;
+        }
+        let rname = line[17..20].trim().to_uppercase();
+        let rseq: i32 = line[22..26].trim().parse().unwrap_or((residues.len() + 1) as i32);
+        let x: f64 = line[30..38].trim().parse().unwrap_or(0.0);
+        let y: f64 = line[38..46].trim().parse().unwrap_or(0.0);
+        let z: f64 = line[46..54].trim().parse().unwrap_or(0.0);
+        let idx = residues.len();
+        let h3di = if idx < flex_trace.len() {
+            flex_trace[idx].h3di_norm
+        } else {
+            0.25
+        };
+        residues.push((rseq, rname, [x, y, z], h3di));
+    }
+    if residues.is_empty() {
+        return pgrx::iter::TableIterator::new(std::iter::empty());
+    }
+
+    let n_res = residues.len();
+    // Build weighted undirected residue contact graph G = (V, E)
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_res];
+    for i in 0..n_res {
+        for j in (i + 1)..n_res {
+            let dx = residues[i].2[0] - residues[j].2[0];
+            let dy = residues[i].2[1] - residues[j].2[1];
+            let dz = residues[i].2[2] - residues[j].2[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist <= cutoff {
+                let d_excess = (dist - 3.8).max(0.0);
+                let w_dist = (-(d_excess * d_excess) / (2.0 * 3.2 * 3.2)).exp();
+                let hi = residues[i].3;
+                let hj = residues[j].3;
+                let h_mean = 0.5 * (hi + hj);
+                let hinge_bonus = if (0.28..=0.68).contains(&h_mean) { 1.12 } else { 1.0 };
+                let w_dyn = ((1.0 - 0.55 * hi).max(0.1) * (1.0 - 0.55 * hj).max(0.1)).sqrt() * hinge_bonus;
+                let w_chem = pgbio_allosteric_relay_boost(&residues[i].1, &residues[j].1);
+                let cap = (w_dist * w_dyn * w_chem).clamp(0.02, 1.0);
+                adj[i].push((j, cap));
+                adj[j].push((i, cap));
+            }
+        }
+    }
+
+    let frust_vec: Vec<f64> = (0..n_res)
+        .map(|i| pgbio_residue_frustration_index(&residues[i].1, residues[i].3, adj[i].len()))
+        .collect();
+
+    // Rank-1 Orthosteric Pocket (pk1): tuple indices (p.4 = cx, p.5 = cy, p.6 = cz, p.7 = z_order_center)
+    let pk1 = &raw_pockets[0];
+    let c1 = [pk1.4, pk1.5, pk1.6];
+    let r1_rad = 6.2;
+    let mut ortho_lining: Vec<usize> = (0..n_res)
+        .filter(|&i| {
+            let dx = residues[i].2[0] - c1[0];
+            let dy = residues[i].2[1] - c1[1];
+            let dz = residues[i].2[2] - c1[2];
+            (dx * dx + dy * dy + dz * dz).sqrt() <= r1_rad
+        })
+        .collect();
+    if ortho_lining.is_empty() {
+        // Fallback: closest residue to pk1 centroid
+        let best_i = (0..n_res)
+            .min_by(|&a, &b| {
+                let da = (residues[a].2[0] - c1[0]).powi(2)
+                    + (residues[a].2[1] - c1[1]).powi(2)
+                    + (residues[a].2[2] - c1[2]).powi(2);
+                let db = (residues[b].2[0] - c1[0]).powi(2)
+                    + (residues[b].2[1] - c1[1]).powi(2)
+                    + (residues[b].2[2] - c1[2]).powi(2);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(0);
+        ortho_lining.push(best_i);
+    }
+
+    let ortho_mean_h3di = ortho_lining.iter().map(|&i| residues[i].3).sum::<f64>() / (ortho_lining.len() as f64);
+    let ortho_mean_frust = ortho_lining.iter().map(|&i| frust_vec[i]).sum::<f64>() / (ortho_lining.len() as f64);
+
+    // Modified Dijkstra Widest-Path (Max-Min Bottleneck Capacity) from pk1 lining residues
+    let mut cap_dist = vec![0.0f64; n_res];
+    let mut parent: Vec<Option<usize>> = vec![None; n_res];
+    let mut hops = vec![0usize; n_res];
+    let mut visited = vec![false; n_res];
+    for &s in &ortho_lining {
+        cap_dist[s] = 1.0;
+    }
+
+    for _ in 0..n_res {
+        let mut u_opt: Option<usize> = None;
+        let mut best_c = 0.0f64;
+        for v in 0..n_res {
+            if !visited[v] && cap_dist[v] > best_c {
+                best_c = cap_dist[v];
+                u_opt = Some(v);
+            }
+        }
+        let u = match u_opt {
+            Some(idx) => idx,
+            None => break,
+        };
+        visited[u] = true;
+        let hop_decay = (-0.035 * ((hops[u] + 1) as f64)).exp();
+        for &(nb, w_edge) in &adj[u] {
+            if visited[nb] {
+                continue;
+            }
+            let cand_cap = cap_dist[u].min(w_edge * hop_decay);
+            if cand_cap > cap_dist[nb] {
+                cap_dist[nb] = cand_cap;
+                parent[nb] = Some(u);
+                hops[nb] = hops[u] + 1;
+            }
+        }
+    }
+
+    // Evaluate distal candidate pockets pk2..pkK
+    struct DistalPathwaySummary {
+        rank: i32,
+        id: String,
+        dist_a: f64,
+        hop_cnt: i32,
+        bottleneck_cap: f64,
+        bottleneck_res_seq: u16,
+        bottleneck_res_lbl: String,
+        mean_frust: f64,
+        cryptic_score: f64,
+        allo_score: f64,
+        path_labels: Vec<String>,
+        waypoints_seq: [u16; 3],
+        passes: bool,
+        verdict: String,
+        regime_code: u8,
+        z_morton: u64,
+    }
+
+    let mut summaries: Vec<DistalPathwaySummary> = Vec::new();
+    for pk in raw_pockets.iter().skip(1) {
+        let p_rank = pk.0;
+        let p_id = pk.1.clone();
+        let p2_score = pk.2;
+        let ck = [pk.4, pk.5, pk.6];
+        let rk_rad = 6.2;
+        let dist_1k = ((ck[0] - c1[0]).powi(2) + (ck[1] - c1[1]).powi(2) + (ck[2] - c1[2]).powi(2)).sqrt();
+
+        let lining_k: Vec<usize> = (0..n_res)
+            .filter(|&i| {
+                let dx = residues[i].2[0] - ck[0];
+                let dy = residues[i].2[1] - ck[1];
+                let dz = residues[i].2[2] - ck[2];
+                (dx * dx + dy * dy + dz * dz).sqrt() <= rk_rad
+            })
+            .collect();
+
+        let (mean_h_k, max_h_k) = if !lining_k.is_empty() {
+            let m = lining_k.iter().map(|&i| residues[i].3).sum::<f64>() / (lining_k.len() as f64);
+            let mx = lining_k.iter().map(|&i| residues[i].3).fold(0.0f64, f64::max);
+            (m, mx)
+        } else {
+            (0.35, 0.45)
+        };
+        let band_gauss = (-((mean_h_k - 0.50).powi(2)) / (2.0 * 0.16 * 0.16)).exp();
+        let lid_boost = if (0.28..=0.70).contains(&mean_h_k) && max_h_k >= 0.40 { 0.18 } else { 0.0 };
+        let cryptic_k = (band_gauss + lid_boost).clamp(0.15, 1.0);
+
+        // Best target residue t in lining_k with highest widest-path capacity from pk1
+        let best_t_opt = lining_k
+            .iter()
+            .copied()
+            .max_by(|&a, &b| cap_dist[a].partial_cmp(&cap_dist[b]).unwrap_or(std::cmp::Ordering::Equal));
+
+        let (f_1k, path_indices) = if let Some(t_idx) = best_t_opt {
+            if cap_dist[t_idx] > 1e-6 {
+                let mut path = Vec::new();
+                let mut cur = Some(t_idx);
+                while let Some(c_i) = cur {
+                    path.push(c_i);
+                    cur = parent[c_i];
+                    if path.len() > n_res {
+                        break;
+                    }
+                }
+                path.reverse();
+                (cap_dist[t_idx], path)
+            } else {
+                (0.0, Vec::new())
+            }
+        } else {
+            (0.0, Vec::new())
+        };
+
+        // Identify bottleneck residue along path & compute mean pathway frustration
+        let mut bn_idx = path_indices.first().copied().unwrap_or(0);
+        let mut min_edge_w = 2.0f64;
+        if path_indices.len() >= 2 {
+            for w_pair in path_indices.windows(2) {
+                let u = w_pair[0];
+                let v = w_pair[1];
+                if let Some(&(_, w_uv)) = adj[u].iter().find(|&&(nb, _)| nb == v) {
+                    if w_uv < min_edge_w {
+                        min_edge_w = w_uv;
+                        bn_idx = v;
+                    }
+                }
+            }
+        }
+
+        let mean_path_frust = if !path_indices.is_empty() {
+            path_indices.iter().map(|&i| frust_vec[i]).sum::<f64>() / (path_indices.len() as f64)
+        } else if !lining_k.is_empty() {
+            lining_k.iter().map(|&i| frust_vec[i]).sum::<f64>() / (lining_k.len() as f64)
+        } else {
+            0.0
+        };
+        let frust_contrast = ortho_mean_frust - mean_path_frust;
+        let sigma_frust = (0.55 + 0.35 * frust_contrast).clamp(0.15, 1.0);
+
+        let w_dist_win = if dist_1k < 10.0 {
+            (-((10.0 - dist_1k).powi(2)) / (2.0 * 2.5 * 2.5)).exp()
+        } else if dist_1k <= 38.0 {
+            1.0
+        } else {
+            (-((dist_1k - 38.0).powi(2)) / (2.0 * 8.0 * 8.0)).exp()
+        };
+
+        let p2_norm = (p2_score / 25.0).clamp(0.35, 1.0);
+        let allo_score = if f_1k > 0.05 {
+            (w_dist_win * (0.42 * f_1k + 0.24 * cryptic_k + 0.18 * sigma_frust + 0.16 * p2_norm)).clamp(0.0, 0.995)
+        } else {
+            0.0
+        };
+
+        let passes = (10.0..=38.0).contains(&dist_1k) && f_1k >= 0.35 && allo_score >= 0.45;
+        let (regime_code, verdict) = if !passes {
+            if f_1k < 0.05 {
+                (3u8, "DECOUPLED_NO_CONTACT_PATHWAY".to_string())
+            } else if !(10.0..=38.0).contains(&dist_1k) {
+                (3u8, "OUTSIDE_ALLOSTERIC_DISTANCE_WINDOW".to_string())
+            } else {
+                (4u8, "WEAK_DISSIPATED_ALLOSTERIC_PATH".to_string())
+            }
+        } else if cryptic_k >= 0.55 {
+            (1u8, "CRYPTIC_ALLOSTERIC_HOTSPOT".to_string())
+        } else {
+            (2u8, "COUPLED_ALLOSTERIC_MODULATOR_POCKET".to_string())
+        };
+
+        let path_labels: Vec<String> = path_indices
+            .iter()
+            .map(|&i| format!("{}{}", residues[i].1, residues[i].0))
+            .collect();
+        let bn_seq = (residues[bn_idx].0.max(0) as u16).max(1);
+        let bn_lbl = format!("{}{}", residues[bn_idx].1, residues[bn_idx].0);
+        let mut wp = [0u16; 3];
+        if !path_indices.is_empty() {
+            wp[0] = residues[path_indices[0]].0.max(0) as u16;
+            wp[1] = residues[path_indices[path_indices.len() / 2]].0.max(0) as u16;
+            wp[2] = residues[*path_indices.last().unwrap()].0.max(0) as u16;
+        }
+
+        summaries.push(DistalPathwaySummary {
+            rank: p_rank,
+            id: p_id,
+            dist_a: dist_1k,
+            hop_cnt: path_indices.len().saturating_sub(1) as i32,
+            bottleneck_cap: f_1k,
+            bottleneck_res_seq: bn_seq,
+            bottleneck_res_lbl: bn_lbl,
+            mean_frust: mean_path_frust,
+            cryptic_score: cryptic_k,
+            allo_score,
+            path_labels,
+            waypoints_seq: wp,
+            passes,
+            verdict,
+            regime_code,
+            z_morton: pk.7 as u64,
+        });
+    }
+
+    // Build inline <= 192 B zero-TOAST "PGAL" container (64B header + 32B * K, K <= 4)
+    let k_paths = summaries.len().min(4);
+    let best_idx = summaries
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.allo_score.partial_cmp(&b.allo_score).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(idx, _)| idx);
+
+    let (best_rank_u8, max_bn_cap, best_allo, best_frust, best_dist, best_z) = if let Some(bi) = best_idx {
+        let s = &summaries[bi];
+        (
+            s.rank as u8,
+            s.bottleneck_cap as f32,
+            s.allo_score as f32,
+            s.mean_frust as f32,
+            s.dist_a as f32,
+            s.z_morton,
+        )
+    } else {
+        (0u8, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u64)
+    };
+
+    let ortho_z = pk1.7 as u64;
+    let sk_lo = pgbio_fmix64_layer24(ortho_z ^ best_z.rotate_left(17) ^ ((best_rank_u8 as u64) << 48));
+    let sk_hi = !sk_lo; // Balanced 128-bit 64-hot allosteric pathway sketch (popcount == 64)
+
+    let mut pgal = Vec::with_capacity(64 + 32 * k_paths);
+    pgal.extend_from_slice(&PGAL_MAGIC); // 0..4 (4B)
+    pgal.extend_from_slice(&(n_res.min(65535) as u16).to_le_bytes()); // 4..6 (2B)
+    pgal.push(k_paths as u8); // 6..7 (1B)
+    pgal.push(best_rank_u8); // 7..8 (1B)
+    pgal.extend_from_slice(&(pk1.2 as f32).to_le_bytes()); // 8..12 (4B)
+    pgal.extend_from_slice(&(ortho_mean_h3di as f32).to_le_bytes()); // 12..16 (4B)
+    pgal.extend_from_slice(&max_bn_cap.to_le_bytes()); // 16..20 (4B)
+    pgal.extend_from_slice(&best_allo.to_le_bytes()); // 20..24 (4B)
+    pgal.extend_from_slice(&best_frust.to_le_bytes()); // 24..28 (4B)
+    pgal.extend_from_slice(&best_dist.to_le_bytes()); // 28..32 (4B)
+    pgal.extend_from_slice(&ortho_z.to_le_bytes()); // 32..40 (8B)
+    pgal.extend_from_slice(&best_z.to_le_bytes()); // 40..48 (8B)
+    pgal.extend_from_slice(&sk_lo.to_le_bytes()); // 48..56 (8B)
+    pgal.extend_from_slice(&sk_hi.to_le_bytes()); // 56..64 (8B)
+
+    for s in summaries.iter().take(k_paths) {
+        pgal.push(s.rank as u8);
+        pgal.push(s.hop_cnt.clamp(0, 255) as u8);
+        pgal.push(s.regime_code);
+        pgal.push(if s.passes { 1 } else { 0 });
+        pgal.extend_from_slice(&(s.dist_a as f32).to_le_bytes());
+        pgal.extend_from_slice(&(s.bottleneck_cap as f32).to_le_bytes());
+        pgal.extend_from_slice(&(s.cryptic_score as f32).to_le_bytes());
+        pgal.extend_from_slice(&(s.mean_frust as f32).to_le_bytes());
+        pgal.extend_from_slice(&(s.allo_score as f32).to_le_bytes());
+        pgal.extend_from_slice(&s.bottleneck_res_seq.to_le_bytes());
+        pgal.extend_from_slice(&s.waypoints_seq[0].to_le_bytes());
+        pgal.extend_from_slice(&s.waypoints_seq[1].to_le_bytes());
+        pgal.extend_from_slice(&s.waypoints_seq[2].to_le_bytes());
+    }
+
+    let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+    let out: Vec<_> = summaries
+        .into_iter()
+        .map(|s| {
+            (
+                s.rank,
+                s.id,
+                r4(s.dist_a),
+                s.hop_cnt,
+                r4(s.bottleneck_cap),
+                s.bottleneck_res_lbl,
+                r4(s.mean_frust),
+                r4(s.cryptic_score),
+                r4(s.allo_score),
+                s.path_labels,
+                s.passes,
+                s.verdict,
+                pgal.clone(),
+            )
+        })
+        .collect();
+
+    pgrx::iter::TableIterator::new(out.into_iter())
+}
+
+/// O(1) 64-Byte Header Peek on a packed `"PGAL"` Allosteric Coupling container, backed by
+/// the thread-local 16-slot decoded header cache (`PGBIO_CONTAINER_PEEK_CACHE`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_peek_allosteric_header(
+    pgal_bytea: Vec<u8>,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(n_residues, i32),
+        name!(n_distal_pathways, i32),
+        name!(best_distal_rank, i32),
+        name!(ortho_p2rank_score, f64),
+        name!(ortho_mean_h3di, f64),
+        name!(max_bottleneck_cap, f64),
+        name!(best_allosteric_score, f64),
+        name!(best_pathway_frustration, f64),
+        name!(best_center_dist_a, f64),
+        name!(passes_allosteric_gate, bool),
+        name!(cache_hit, bool),
+        name!(byte_size, i32),
+    ),
+> {
+    if pgal_bytea.len() < 64 || &pgal_bytea[0..4] != &PGAL_MAGIC {
+        return pgrx::iter::TableIterator::new(std::iter::empty());
+    }
+    let key_hash = pgbio_hash_container_header(&pgal_bytea);
+    let slot_idx = (key_hash as usize) & 15;
+    let b_len = pgal_bytea.len() as i32;
+
+    let (slot, was_hit) = PGBIO_CONTAINER_PEEK_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let cur = cache.slots[slot_idx];
+        if cur.key_hash == key_hash && cur.byte_len == b_len && cur.magic == PGAL_MAGIC {
+            cache.total_hits += 1;
+            return (cur, true);
+        }
+        let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+        let n_res = u16::from_le_bytes([pgal_bytea[4], pgal_bytea[5]]) as i32;
+        let n_paths = pgal_bytea[6] as i32;
+        let best_rk = pgal_bytea[7] as i32;
+        let ortho_p2 = r4(f32::from_le_bytes(pgal_bytea[8..12].try_into().unwrap()) as f64);
+        let ortho_h = r4(f32::from_le_bytes(pgal_bytea[12..16].try_into().unwrap()) as f64);
+        let max_bn = r4(f32::from_le_bytes(pgal_bytea[16..20].try_into().unwrap()) as f64);
+        let best_sc = r4(f32::from_le_bytes(pgal_bytea[20..24].try_into().unwrap()) as f64);
+        let best_fr = r4(f32::from_le_bytes(pgal_bytea[24..28].try_into().unwrap()) as f64);
+        let best_d = r4(f32::from_le_bytes(pgal_bytea[28..32].try_into().unwrap()) as f64);
+        let passes = (10.0..=38.0).contains(&best_d) && max_bn >= 0.35 && best_sc >= 0.45;
+
+        let new_slot = PgBioHeaderCacheSlot {
+            key_hash,
+            byte_len: b_len,
+            magic: PGAL_MAGIC,
+            n_items: n_res,
+            count_b: n_paths,
+            rank_c: best_rk,
+            m1: ortho_p2,
+            m2: ortho_h,
+            m3: max_bn,
+            m4: best_sc,
+            m5: best_fr,
+            m6: best_d,
+            passes,
+        };
+        cache.slots[slot_idx] = new_slot;
+        (new_slot, false)
+    });
+
+    let row = (
+        slot.n_items,
+        slot.count_b,
+        slot.rank_c,
+        slot.m1,
+        slot.m2,
+        slot.m3,
+        slot.m4,
+        slot.m5,
+        slot.m6,
+        slot.passes,
+        was_hit,
+        slot.byte_len,
+    );
+    pgrx::iter::TableIterator::new(std::iter::once(row))
+}
+
+/// Hardware POPCNT 128-Bit 64-Hot Allosteric Pathway Similarity + Conductance Concordance
+/// between two `"PGAL"` containers (`bio_allosteric_pathway_similarity`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_allosteric_pathway_similarity(
+    pgal_a: Vec<u8>,
+    pgal_b: Vec<u8>,
+) -> f64 {
+    if pgal_a.len() < 64 || pgal_b.len() < 64 || &pgal_a[0..4] != &PGAL_MAGIC || &pgal_b[0..4] != &PGAL_MAGIC {
+        return 0.0;
+    }
+    let a_lo = u64::from_le_bytes(pgal_a[48..56].try_into().unwrap());
+    let a_hi = u64::from_le_bytes(pgal_a[56..64].try_into().unwrap());
+    let b_lo = u64::from_le_bytes(pgal_b[48..56].try_into().unwrap());
+    let b_hi = u64::from_le_bytes(pgal_b[56..64].try_into().unwrap());
+    let ham = (a_lo ^ b_lo).count_ones() + (a_hi ^ b_hi).count_ones();
+    let sketch_sim = 1.0 - (ham as f64) / 128.0;
+
+    let sc_a = f32::from_le_bytes(pgal_a[20..24].try_into().unwrap()) as f64;
+    let sc_b = f32::from_le_bytes(pgal_b[20..24].try_into().unwrap()) as f64;
+    let sc_concord = (1.0 - (sc_a - sc_b).abs()).clamp(0.0, 1.0);
+    (((0.70 * sketch_sim + 0.30 * sc_concord) * 10000.0).round() / 10000.0).clamp(0.0, 1.0)
+}
+
+/// Universal O(1) Zero-Copy Header Dispatcher & Thread-Local Memoization Gate across all
+/// `pg_bio` inline binary containers (`"PGPA"`, `"PGFP"`, `"PGMC"`, `"PGRX"`, `"PGAL"`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_peek_container_fast(
+    container_bytea: Vec<u8>,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(container_magic, String),
+        name!(byte_size, i32),
+        name!(is_inline_zero_toast, bool),
+        name!(primary_metric, f64),
+        name!(secondary_metric, f64),
+        name!(passes_quality_gate, bool),
+        name!(gate_verdict, String),
+        name!(thread_cache_hit, bool),
+        name!(total_thread_cache_hits, i64),
+    ),
+> {
+    if container_bytea.len() < 16 {
+        return pgrx::iter::TableIterator::new(std::iter::empty());
+    }
+    let magic: [u8; 4] = container_bytea[0..4].try_into().unwrap();
+    let magic_str = String::from_utf8_lossy(&magic).to_string();
+    let b_len = container_bytea.len() as i32;
+    let is_inline = b_len < 2000;
+    let key_hash = pgbio_hash_container_header(&container_bytea);
+    let slot_idx = (key_hash as usize) & 15;
+
+    let (slot, was_hit, total_hits) = PGBIO_CONTAINER_PEEK_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let cur = cache.slots[slot_idx];
+        if cur.key_hash == key_hash && cur.byte_len == b_len && cur.magic == magic {
+            cache.total_hits += 1;
+            let th = cache.total_hits;
+            return (cur, true, th);
+        }
+        let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+        let (m1, m2, passes) = match &magic {
+            b"PGAL" if container_bytea.len() >= 64 => {
+                let bn = r4(f32::from_le_bytes(container_bytea[16..20].try_into().unwrap()) as f64);
+                let sc = r4(f32::from_le_bytes(container_bytea[20..24].try_into().unwrap()) as f64);
+                let d = f32::from_le_bytes(container_bytea[28..32].try_into().unwrap()) as f64;
+                (sc, bn, (10.0..=38.0).contains(&d) && bn >= 0.35 && sc >= 0.45)
+            }
+            b"PGRX" if container_bytea.len() >= 24 => {
+                let d2 = r4(f32::from_le_bytes(container_bytea[12..16].try_into().unwrap()) as f64);
+                let ps = r4(f32::from_le_bytes(container_bytea[16..20].try_into().unwrap()) as f64);
+                (d2, ps, d2 <= 26.2962)
+            }
+            b"PGMC" if container_bytea.len() >= 64 => {
+                let cshm = r4(f32::from_le_bytes(container_bytea[8..12].try_into().unwrap()) as f64);
+                let bvs = r4(f32::from_le_bytes(container_bytea[12..16].try_into().unwrap()) as f64);
+                let dev = f32::from_le_bytes(container_bytea[16..20].try_into().unwrap()) as f64;
+                let ang = f32::from_le_bytes(container_bytea[20..24].try_into().unwrap()) as f64;
+                (cshm, bvs, cshm <= 3.5 && dev <= 0.35 && ang >= 80.0)
+            }
+            b"PGFP" if container_bytea.len() >= 32 => {
+                let mh = r4((container_bytea[8] as f64) / 255.0);
+                let cf = r4((container_bytea[9] as f64) / 255.0);
+                (mh, cf, cf >= 0.15)
+            }
+            b"PGPA" if container_bytea.len() >= 16 => {
+                let mini_pae = r4((container_bytea[13] as f64) * 0.1);
+                let ipsae = r4((container_bytea[14] as f64) / 250.0);
+                (ipsae, mini_pae, ipsae >= 0.55 && mini_pae <= 3.5)
+            }
+            _ => (0.0, 0.0, false),
+        };
+        let new_slot = PgBioHeaderCacheSlot {
+            key_hash,
+            byte_len: b_len,
+            magic,
+            m1,
+            m2,
+            passes,
+            ..Default::default()
+        };
+        cache.slots[slot_idx] = new_slot;
+        let th = cache.total_hits;
+        (new_slot, false, th)
+    });
+
+    let verdict = if slot.passes {
+        format!("{}_VERIFIED_PASS", magic_str)
+    } else {
+        format!("{}_GATE_REJECTED", magic_str)
+    };
+    let row = (
+        magic_str,
+        b_len,
+        is_inline,
+        slot.m1,
+        slot.m2,
+        slot.passes,
+        verdict,
+        was_hit,
+        total_hits,
+    );
+    pgrx::iter::TableIterator::new(std::iter::once(row))
+}
+
 
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -20091,6 +20796,119 @@ ATOM      5  SG  CYS A  35       8.660   8.660  11.340  1.00 96.00           S";
             "Closed ZnCys4 zinc finger must be flagged as STRUCTURAL_OCCLUDED_SITE, got: {:?}",
             mc_struct
         );
+    }
+
+    #[pg_test]
+    fn test_layer25_allosteric_pgal_and_container_cache() {
+        // 1. Build a 2-Pocket Allosterically Coupled Enzyme PDB:
+        //    - pk1: Rigid Orthosteric Core at (10.0, 10.0, 10.0)
+        //    - Relay Bridge: Aromatic/Charged Allosteric Corridor along X = 14.0 -> 28.0 (step 3.6 A < 8.5 A cutoff)
+        //    - pk2: Cryptic Allosteric Pocket at (32.0, 10.0, 10.0), D_{1->2} = 22.0 A in [10, 38] A window
+        let mut pdb_lines = Vec::new();
+        let mut serial = 1;
+        let pk1_core = [
+            ("TRP", 10, [6.2, 10.0, 10.0]),
+            ("PHE", 11, [13.8, 10.0, 10.0]),
+            ("TYR", 12, [10.0, 6.2, 10.0]),
+            ("VAL", 13, [10.0, 13.8, 10.0]),
+            ("LEU", 14, [10.0, 10.0, 6.2]),
+            ("ILE", 15, [10.0, 10.0, 13.8]),
+            ("HIS", 16, [7.3, 7.3, 10.0]),
+            ("ASP", 17, [12.7, 12.7, 10.0]),
+            ("MET", 18, [7.3, 12.7, 10.0]),
+            ("VAL", 19, [12.7, 7.3, 10.0]),
+        ];
+        for &(rname, rseq, center) in &pk1_core {
+            for &(aname, off, elem) in &[
+                ("N", [-1.2, 0.0, 0.0], "N"),
+                ("CA", [0.0, 0.0, 0.0], "C"),
+                ("C", [1.2, 0.0, 0.0], "C"),
+                ("O", [1.5, 1.1, 0.0], "O"),
+                ("CB", [0.0, -1.3, 0.4], "C"),
+                ("CG", [0.4, -2.2, -0.5], "C"),
+            ] {
+                pdb_lines.push(format!(
+                    "ATOM  {:5} {:<4} {:3} A{:4}    {:8.3}{:8.3}{:8.3}  1.00 96.50          {:>2}",
+                    serial, aname, rname, rseq,
+                    center[0] + off[0], center[1] + off[1], center[2] + off[2], elem
+                ));
+                serial += 1;
+            }
+        }
+        // Allosteric relay bridge connecting X = 14.0 to X = 28.0
+        let relay_bridge = [
+            ("HIS", 25, [16.5, 10.0, 10.0]),
+            ("ASP", 26, [20.0, 10.2, 10.0]),
+            ("TYR", 27, [23.5, 9.8, 10.0]),
+            ("GLU", 28, [26.8, 10.0, 10.0]),
+        ];
+        for &(rname, rseq, center) in &relay_bridge {
+            for &(aname, off, elem) in &[
+                ("N", [-1.2, 0.0, 0.0], "N"),
+                ("CA", [0.0, 0.0, 0.0], "C"),
+                ("C", [1.2, 0.0, 0.0], "C"),
+                ("O", [1.5, 1.1, 0.0], "O"),
+            ] {
+                pdb_lines.push(format!(
+                    "ATOM  {:5} {:<4} {:3} A{:4}    {:8.3}{:8.3}{:8.3}  1.00 78.00          {:>2}",
+                    serial, aname, rname, rseq,
+                    center[0] + off[0], center[1] + off[1], center[2] + off[2], elem
+                ));
+                serial += 1;
+            }
+        }
+        // pk2: Cryptic Allosteric Pocket at (32.0, 10.0, 10.0)
+        let pk2_allo = [
+            ("GLY", 40, [28.2, 10.0, 10.0]),
+            ("SER", 41, [35.8, 10.0, 10.0]),
+            ("PRO", 42, [32.0, 6.2, 10.0]),
+            ("ASP", 43, [32.0, 13.8, 10.0]),
+            ("ASN", 44, [32.0, 10.0, 6.2]),
+            ("GLU", 45, [32.0, 10.0, 13.8]),
+            ("HIS", 46, [29.3, 7.3, 10.0]),
+            ("TYR", 47, [34.7, 12.7, 10.0]),
+        ];
+        for &(rname, rseq, center) in &pk2_allo {
+            for &(aname, off, elem) in &[
+                ("N", [-1.2, 0.0, 0.0], "N"),
+                ("CA", [0.0, 0.0, 0.0], "C"),
+                ("C", [1.2, 0.0, 0.0], "C"),
+                ("O", [1.5, 1.1, 0.0], "O"),
+                ("CB", [0.0, -1.3, 0.4], "C"),
+            ] {
+                pdb_lines.push(format!(
+                    "ATOM  {:5} {:<4} {:3} A{:4}    {:8.3}{:8.3}{:8.3}  1.00 62.00          {:>2}",
+                    serial, aname, rname, rseq,
+                    center[0] + off[0], center[1] + off[1], center[2] + off[2], elem
+                ));
+                serial += 1;
+            }
+        }
+        let coupled_pdb = pdb_lines.join("\n");
+
+        let rows: Vec<_> = crate::bio_allosteric_orthosteric_coupling(&coupled_pdb, 5, 8.5).collect();
+        assert!(!rows.is_empty(), "Expected distal allosteric candidate pockets");
+        let best = rows.iter().find(|r| r.10).expect("Expected coupled allosteric pathway to pass gate");
+        assert!(
+            best.2 >= 10.0 && best.2 <= 38.0 && best.4 >= 0.35 && best.8 >= 0.45 && best.12.len() <= 192,
+            "Expected coupled allosteric pocket in [10, 38] A with bottleneck >= 0.35 and PGAL <= 192 B, got: {:?}",
+            (best.0, &best.1, best.2, best.3, best.4, &best.5, best.8, best.10, &best.11, best.12.len())
+        );
+
+        // 2. Verify Thread-Local Decoded Header Memoization Cache (1st peek = cold miss, 2nd peek = warm cache hit!)
+        let pgal_bytes = best.12.clone();
+        let peek1 = crate::bio_peek_allosteric_header(pgal_bytes.clone()).next().unwrap();
+        let peek2 = crate::bio_peek_allosteric_header(pgal_bytes.clone()).next().unwrap();
+        assert!(!peek1.10, "First header peek on new PGAL container must be a cold miss");
+        assert!(peek2.10 && peek2.9, "Second header peek on same PGAL container must be a thread-local cache hit");
+
+        // 3. Verify Universal Container Fast Peek (`bio_peek_container_fast`) across PGAL and PGRX
+        let fast_pgal = crate::bio_peek_container_fast(pgal_bytes.clone()).next().unwrap();
+        assert_eq!(fast_pgal.0, "PGAL");
+        assert!(fast_pgal.2 && fast_pgal.5 && fast_pgal.7);
+
+        let sim_self = crate::bio_allosteric_pathway_similarity(pgal_bytes.clone(), pgal_bytes);
+        assert!((sim_self - 1.0).abs() < 1e-6);
     }
 }
 
