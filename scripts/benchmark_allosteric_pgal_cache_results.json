@@ -1,0 +1,40 @@
+{
+  "layer": "Layer 25: Orthosterically-Conditioned Allosteric Contact-Graph Widest-Path (PGAL) & Thread-Local Zero-Copy Header Cache",
+  "pgal_container_bytes": 128,
+  "allosteric_widest_path_solves_per_sec": 109837.8,
+  "python_widest_path_solves_per_sec": 8803.2,
+  "widest_path_speedup_vs_python": 12.48,
+  "cached_container_header_peeks_per_sec": 217406.8,
+  "total_thread_cache_hits": 99999,
+  "coupled_allosteric_pocket": {
+    "distal_rank": 2,
+    "pocket_id": "pk2",
+    "ortho_to_distal_dist_a": 16.8988,
+    "hop_count": 4,
+    "minimax_bottleneck_cap": 0.8648,
+    "bottleneck_residue": "GLU28",
+    "mean_pathway_frustration": 0.2616,
+    "distal_cryptic_score": 0.8695,
+    "allosteric_coupling_score": 0.8859,
+    "pathway_residues": [
+      "HIS25",
+      "ASP26",
+      "TYR27",
+      "GLU28",
+      "HIS46"
+    ],
+    "passes_gate": true,
+    "verdict": "CRYPTIC_ALLOSTERIC_HOTSPOT",
+    "pgal_bytes": 128
+  },
+  "decoupled_pocket_control": {
+    "distal_rank": 2,
+    "pocket_id": "pk2",
+    "ortho_to_distal_dist_a": 21.8014,
+    "hop_count": 0,
+    "minimax_bottleneck_cap": 0.0,
+    "allosteric_coupling_score": 0.0,
+    "passes_gate": false,
+    "verdict": "DECOUPLED_NO_CONTACT_PATHWAY"
+  }
+}

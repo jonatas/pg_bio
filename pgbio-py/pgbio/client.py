@@ -24,6 +24,7 @@ from .models import (
     BioCrypticFlexPocket,
     BioCgrOodGateResult,
     BioMetalloenzymeAudit,
+    BioAllostericPathwayResult,
 )
 
 class PgBioClient:
@@ -1412,6 +1413,80 @@ class PgBioClient:
                     gate_verdict=r[10],
                     packed_pgmc=bytes(r[11]),
                 )
+
+    def evaluate_allosteric_orthosteric_coupling(
+        self,
+        pdb_text: str,
+        max_pockets: int = 5,
+        contact_cutoff_a: float = 8.5,
+    ) -> List[BioAllostericPathwayResult]:
+        """
+        Solves orthosterically-conditioned allosteric contact-graph widest-path conductance
+        (`F_{1->k}`) and local energetic frustration pathways from rank-1 orthosteric pocket
+        (`pk1`) to distal pockets (`pk2..pk5`), emitting relational audit metrics and the
+        inline `<= 192 B` zero-TOAST `"PGAL"` container (`bio_allosteric_orthosteric_coupling`).
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT distal_pocket_rank, distal_pocket_id, ortho_to_distal_dist_a,
+                           pathway_hop_count, minimax_bottleneck_cap, bottleneck_residue,
+                           mean_pathway_frustration, distal_cryptic_score,
+                           allosteric_coupling_score, pathway_residues,
+                           passes_allosteric_gate, allosteric_verdict, packed_pgal
+                    FROM bio_allosteric_orthosteric_coupling(%s, %s, %s);
+                    """,
+                    (pdb_text, max_pockets, contact_cutoff_a),
+                )
+                return [
+                    BioAllostericPathwayResult(
+                        distal_pocket_rank=int(r[0]),
+                        distal_pocket_id=r[1],
+                        ortho_to_distal_dist_a=float(r[2]),
+                        pathway_hop_count=int(r[3]),
+                        minimax_bottleneck_cap=float(r[4]),
+                        bottleneck_residue=r[5],
+                        mean_pathway_frustration=float(r[6]),
+                        distal_cryptic_score=float(r[7]),
+                        allosteric_coupling_score=float(r[8]),
+                        pathway_residues=list(r[9]),
+                        passes_allosteric_gate=bool(r[10]),
+                        allosteric_verdict=r[11],
+                        packed_pgal=bytes(r[12]),
+                    )
+                    for r in cur.fetchall()
+                ]
+
+    def peek_container_fast(self, container_bytea: bytes) -> Dict[str, Any]:
+        """
+        Universal O(1) Zero-Copy Header Dispatcher & Thread-Local Memoization Gate across all
+        `pg_bio` inline binary containers (`"PGPA"`, `"PGFP"`, `"PGMC"`, `"PGRX"`, `"PGAL"`).
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT container_magic, byte_size, is_inline_zero_toast,
+                           primary_metric, secondary_metric, passes_quality_gate,
+                           gate_verdict, thread_cache_hit, total_thread_cache_hits
+                    FROM bio_peek_container_fast(%s);
+                    """,
+                    (container_bytea,),
+                )
+                r = cur.fetchone()
+                return {
+                    "container_magic": r[0],
+                    "byte_size": int(r[1]),
+                    "is_inline_zero_toast": bool(r[2]),
+                    "primary_metric": float(r[3]),
+                    "secondary_metric": float(r[4]),
+                    "passes_quality_gate": bool(r[5]),
+                    "gate_verdict": r[6],
+                    "thread_cache_hit": bool(r[7]),
+                    "total_thread_cache_hits": int(r[8]),
+                }
+
 
 
 
