@@ -9195,6 +9195,64 @@ fn pgbio_get_or_publish_whitening_model(
     (None, false, base_slot)
 }
 
+/// Raw-pointer hardware SIMD dot product (`aarch64` NEON + `x86_64` AVX2 + scalar fallback)
+/// avoiding debug-mode slice construction / `Vec::index` overhead inside inner matrix loops.
+#[inline(always)]
+unsafe fn pgbio_simd_dot_f32_raw(a_ptr: *const f32, b_ptr: *const f32, n: usize) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let va0 = vld1q_f32(a_ptr.add(i));
+            let vb0 = vld1q_f32(b_ptr.add(i));
+            acc0 = vfmaq_f32(acc0, va0, vb0);
+            let va1 = vld1q_f32(a_ptr.add(i + 4));
+            let vb1 = vld1q_f32(b_ptr.add(i + 4));
+            acc1 = vfmaq_f32(acc1, va1, vb1);
+            i += 8;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < n {
+            sum += *a_ptr.add(i) * *b_ptr.add(i);
+            i += 1;
+        }
+        return sum;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            use std::arch::x86_64::*;
+            let mut acc = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let va = _mm256_loadu_ps(a_ptr.add(i));
+                let vb = _mm256_loadu_ps(b_ptr.add(i));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(va, vb));
+                i += 8;
+            }
+            let mut tmp = [0.0f32; 8];
+            _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+            let mut sum: f32 = tmp.iter().sum();
+            while i < n {
+                sum += *a_ptr.add(i) * *b_ptr.add(i);
+                i += 1;
+            }
+            return sum;
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut sum = 0.0f32;
+        for i in 0..n {
+            sum += *a_ptr.add(i) * *b_ptr.add(i);
+        }
+        sum
+    }
+}
+
 #[inline]
 fn pgbio_apply_cached_whitening(vec: &[f32], m: &CachedWhiteningModel) -> Vec<f32> {
     let dim = m.dim;
@@ -9203,11 +9261,15 @@ fn pgbio_apply_cached_whitening(vec: &[f32], m: &CachedWhiteningModel) -> Vec<f3
         pgbio_simd_center_f32(vec, &m.mean, &mut centered);
         let mut out = vec![0.0f32; dim];
         let mut norm_sq = 0.0f32;
-        for i in 0..dim {
-            let row_slice = &m.basis_or_zca[i * dim..i * dim + dim];
-            let yi = pgbio_simd_dot_f32(row_slice, &centered);
-            out[i] = yi;
-            norm_sq += yi * yi;
+        let zca_ptr = m.basis_or_zca.as_ptr();
+        let c_ptr = centered.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        unsafe {
+            for i in 0..dim {
+                let yi = pgbio_simd_dot_f32_raw(zca_ptr.add(i * dim), c_ptr, dim);
+                *out_ptr.add(i) = yi;
+                norm_sq += yi * yi;
+            }
         }
         if norm_sq > 1e-24 {
             let inv_norm = 1.0 / norm_sq.sqrt();
