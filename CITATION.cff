@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: "pg_bio: High-Performance Bioinformatics and 3D Structural Biology Inside PostgreSQL"
+message: "If you use pg_bio in your research, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Jônatas Davi"
+    family-names: "Paganini"
+    website: "https://ideia.me"
+repository-code: "https://github.com/jonatas/pg_bio"
+url: "https://github.com/jonatas/pg_bio"
+license: PostgreSQL
+keywords:
+  - postgresql
+  - bioinformatics
+  - structural-biology
+  - protein-engineering
+  - rust
+  - pgrx
+  - morton-code
+  - esm2
+  - foldseek
+  - pdb
+abstract: >-
+  pg_bio is a PostgreSQL extension written in Rust (pgrx) that embeds sequence
+  alignment, 3D Z-order (Morton) spatial indexing for PDB/mmCIF protein
+  structures, ESM protein language model vector embeddings, Foldseek 3Di
+  structural homology, sparse CSR attention maps, and Runge-Kutta (RK4)
+  bioprocess kinetics directly inside PostgreSQL.
