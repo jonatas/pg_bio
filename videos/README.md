@@ -32,3 +32,6 @@ Welcome to the `pg_bio` video and interactive 3D tutoring directory! Every serie
 
 ### 6. [Episode 09 (Layer 24): Catalytic Metal Cages vs. Zinc Fingers (`CShM`, `BVS` & 96-Byte `CGR` Mahalanobis Gate)](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/studio_deck.html)
 * [MP4 Video](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/ep07_metalmers_cshm_bvs_and_cgr_mahalanobis.mp4) • [Interactive Studio Deck](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/studio_deck.html) • [Talk Track](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/talk_track.md) • [Live SQL](ep07_metalmers_cshm_bvs_and_cgr_mahalanobis/live_demo.sql)
+
+### 7. [Episode 10 (Layer 25): How Distant Pockets Control Enzymes (Allosteric Relay Wires, Widest Paths & 128-Byte `PGAL` Cache)](ep08_allosteric_widest_path_and_pgal_cache/studio_deck.html)
+* [MP4 Video](ep08_allosteric_widest_path_and_pgal_cache/ep08_allosteric_widest_path_and_pgal_cache.mp4) • [Interactive Studio Deck](ep08_allosteric_widest_path_and_pgal_cache/studio_deck.html) • [Talk Track](ep08_allosteric_widest_path_and_pgal_cache/talk_track.md) • [Live SQL](ep08_allosteric_widest_path_and_pgal_cache/live_demo.sql)

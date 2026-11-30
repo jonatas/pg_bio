@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "last_synced_at": "2026-11-29T12:25:08.262700+00:00",
+  "last_synced_at": "2026-11-30T13:05:41.900121+00:00",
   "database_uri": "postgresql://localhost:28818/bio_demo",
   "research_attempts": [
     {
@@ -184,21 +184,25 @@
       "paper_title": "PostgreSQL 18 In-Memory ExpandedObjectHeader (EOH) Cache & PG_DETOAST_DATUM_SLICE 16-Byte Header Peeking for Packed CSR PAE & ZCA Matrices",
       "paper_ref": "PostgreSQL 18 ExpandedObjectHeader (EOH_init_header) & PG_DETOAST_DATUM_SLICE",
       "pg_strategy": "Transfer read-only EOH pointers (MakeExpandedObjectReadOnly) with 64-byte SIMD arenas across chained SQL functions without re-detoasting, and use pg_detoast_datum_slice(datum, 0, 16) to filter packed PGPA CSR columns by cached header ipsae_min_q8 and minipae_q8 with zero payload copy.",
-      "worktree_path": null,
-      "branch_name": null,
-      "status": "Proposed",
-      "theory_test_name": null,
+      "worktree_path": "/Users/jonatas/code/pg_bio/.worktrees/allosteric-pgal-cache",
+      "branch_name": "feat/layer25-allosteric-pgal-widest-path-and-header-cache",
+      "status": "Published",
+      "theory_test_name": "test_layer25_allosteric_pgal_and_container_cache",
       "benchmark_summary": {
-        "header_peek_bytes": "16 B slice (0 payload copy)",
-        "projected_pipeline_speedup": "3.8x-5.2x faster multi-gate SQL projection"
+        "pgal_bytes": 128,
+        "bottleneck_f12": 0.8648,
+        "allosteric_score": 0.8859,
+        "speedup_vs_python": 12.48,
+        "thread_cache_hits": "99999/100000",
+        "widest_path_solves_per_sec": 109838
       },
-      "pr_number": null,
-      "pr_url": null,
-      "blog_post_slug": null,
+      "pr_number": 25,
+      "pr_url": "https://github.com/jonatas/pg_bio/pull/25",
+      "blog_post_slug": "2026-11-30-allosteric-orthosteric-widest-path-pgal-cache-pg-bio.md",
       "video_backlog_id": null,
       "notes": "Proposed by Daily PostgreSQL Systems Sub-Agent (2026-11-27).",
       "created_at": "2026-11-27 09:06:08.512169-03",
-      "updated_at": "2026-11-27 09:06:08.512169-03"
+      "updated_at": "2026-11-30 10:05:41.700621-03"
     },
     {
       "attempt_id": 35,
@@ -238,21 +242,25 @@
       "paper_title": "Orthosterically-Conditioned Allosteric Pocket & Mutational Frustration Pathway Scorer (Eccleston & Furnham 2025; Allofusion JCIM 2025)",
       "paper_ref": "doi:10.1101/2025.06.27.662060 | doi:10.1021/acs.jcim.5c01033",
       "pg_strategy": "Couple Layer 19 bio_detect_top_pockets (pk1..pk5) with PLM attention / contact-graph widest-path conductance F_{1->k} and mutational frustration contrast (bio_detect_allosteric_pockets), emitting Morton z_order_allosteric, 9D RangeFinderPocket, and 16B Fastscan sketches.",
-      "worktree_path": null,
-      "branch_name": null,
-      "status": "Proposed",
-      "theory_test_name": null,
+      "worktree_path": "/Users/jonatas/code/pg_bio/.worktrees/allosteric-pgal-cache",
+      "branch_name": "feat/layer25-allosteric-pgal-widest-path-and-header-cache",
+      "status": "Published",
+      "theory_test_name": "test_layer25_allosteric_pgal_and_container_cache",
       "benchmark_summary": {
-        "index_reuse": "Morton B-tree + 9D RangeFinder GiST + 16B Fastscan",
-        "allosteric_prob_gate": ">= 0.80 for coupled distal clefts (10-38A)"
+        "pgal_bytes": 128,
+        "bottleneck_f12": 0.8648,
+        "allosteric_score": 0.8859,
+        "speedup_vs_python": 12.48,
+        "thread_cache_hits": "99999/100000",
+        "widest_path_solves_per_sec": 109838
       },
-      "pr_number": null,
-      "pr_url": null,
-      "blog_post_slug": null,
+      "pr_number": 25,
+      "pr_url": "https://github.com/jonatas/pg_bio/pull/25",
+      "blog_post_slug": "2026-11-30-allosteric-orthosteric-widest-path-pgal-cache-pg-bio.md",
       "video_backlog_id": null,
       "notes": "Proposed by Daily Bioinformatics Literature Sub-Agent.",
       "created_at": "2026-11-26 18:25:41.28603-03",
-      "updated_at": "2026-11-26 18:25:41.28603-03"
+      "updated_at": "2026-11-30 10:05:41.700621-03"
     },
     {
       "attempt_id": 23,
@@ -281,7 +289,7 @@
       "video_backlog_id": 29,
       "notes": "Merged in PR #20, published blog post on ideia.me, and rendered Episode 07 Veritasium-style video (ep05_ipsae_minipae_cofolding_gate).",
       "created_at": "2026-11-26 18:25:41.143486-03",
-      "updated_at": "2026-11-29 09:25:08.233976-03"
+      "updated_at": "2026-11-30 10:05:41.8902-03"
     },
     {
       "attempt_id": 17,
@@ -354,7 +362,7 @@
       "video_backlog_id": 2,
       "notes": "Merged in PR #19; tying together with PR #16 in unified blog post and video backlog.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-29 09:25:08.233976-03"
+      "updated_at": "2026-11-30 10:05:41.8902-03"
     },
     {
       "attempt_id": 4,
@@ -380,7 +388,7 @@
       "video_backlog_id": 1,
       "notes": "Merged in PR #16; tying together with PR #19 in unified blog post and video backlog.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-29 09:25:08.233976-03"
+      "updated_at": "2026-11-30 10:05:41.8902-03"
     },
     {
       "attempt_id": 3,
@@ -405,7 +413,7 @@
       "video_backlog_id": null,
       "notes": "Merged in PR #15 and published on ideia.me.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-29 09:25:08.233976-03"
+      "updated_at": "2026-11-30 10:05:41.8902-03"
     },
     {
       "attempt_id": 2,
@@ -429,7 +437,7 @@
       "video_backlog_id": null,
       "notes": "Merged in PR #14 and published on ideia.me.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-29 09:25:08.233976-03"
+      "updated_at": "2026-11-30 10:05:41.8902-03"
     },
     {
       "attempt_id": 1,
@@ -454,7 +462,7 @@
       "video_backlog_id": null,
       "notes": "Merged in PR #13 and published on ideia.me.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-29 09:25:08.233976-03"
+      "updated_at": "2026-11-30 10:05:41.8902-03"
     }
   ],
   "video_backlog": [
@@ -471,7 +479,7 @@
       "speedup_metric": "20.96x faster than Python/RDKit pull (1.65 ms/complex across 120 complexes)",
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-29 09:25:08.233976-03"
+      "updated_at": "2026-11-30 10:05:41.8902-03"
     },
     {
       "video_id": 2,
@@ -486,7 +494,7 @@
       "speedup_metric": "2.09M EnzRef 1280-D triplets/sec/core & 617.8k ZCA-whitened SLiM windows/sec/core",
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-29 09:25:08.233976-03"
+      "updated_at": "2026-11-30 10:05:41.8902-03"
     },
     {
       "video_id": 29,
@@ -501,7 +509,7 @@
       "speedup_metric": "+0.7065 IDR rescue (ipTM 0.1250 -> ipSAE 0.8315) + 194.13x smaller inline CSR (26,316 complexes/sec/core)",
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-27 09:38:12.46352-03",
-      "updated_at": "2026-11-29 09:25:08.233976-03"
+      "updated_at": "2026-11-30 10:05:41.8902-03"
     },
     {
       "video_id": 60,
@@ -532,6 +540,21 @@
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-29 09:25:07.86531-03",
       "updated_at": "2026-11-29 09:25:07.86531-03"
+    },
+    {
+      "video_id": 83,
+      "episode_slug": "ep08_allosteric_widest_path_and_pgal_cache",
+      "title": "Ep 10: How Distant Pockets Control Enzymes (Allosteric Relay Wires & Widest Paths)",
+      "layer_name": "Layer 25: Allosteric Widest-Path Conductance & Thread-Local Header Cache",
+      "attempt_code": "ATT-2026-11-26-ALLOSTERIC-ORTHO-COUPLING",
+      "pr_number": 25,
+      "blog_post_slug": "2026-11-30-allosteric-orthosteric-widest-path-pgal-cache-pg-bio.md",
+      "bio_problem": "Static pocket scanners score distant surface dimples in isolation without checking if an allosteric relay wire connects them to the active site.",
+      "cs_mechanism": "Modified Dijkstra widest-path conductance F_{1->k} across 8.5 A contact graph + 128-byte zero-TOAST PGAL container + 16-slot thread-local header cache.",
+      "speedup_metric": "109,838 widest-path solves/sec (12.5x faster than Python) + 99,999/100,000 L1 cache hits + 128 B PGAL",
+      "status": "Published_IdeiaMe",
+      "created_at": "2026-11-30 10:05:41.700621-03",
+      "updated_at": "2026-11-30 10:05:41.700621-03"
     }
   ]
 }
