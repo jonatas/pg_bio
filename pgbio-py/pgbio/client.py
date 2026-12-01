@@ -25,6 +25,11 @@ from .models import (
     BioCgrOodGateResult,
     BioMetalloenzymeAudit,
     BioAllostericPathwayResult,
+    BioPerturbationContrastResult,
+    BioDecoyCalibrationResult,
+    BioSensitivityRankResult,
+    BioBinderCounterscreenResult,
+    BioMsmsDereplicationResult,
 )
 
 class PgBioClient:
@@ -1487,14 +1492,349 @@ class PgBioClient:
                     "total_thread_cache_hits": int(r[8]),
                 }
 
+    # ------------------------------------------------------------------
+    # Layer 26: Single-Cell Causal Perturbation, Decoy & Sensitivity SDK
+    # ------------------------------------------------------------------
+    def evaluate_perturbation_contrast(
+        self,
+        healthy_centroid: List[float],
+        diseased_centroid: List[float],
+        ko_diseased_emb: List[float],
+        oe_healthy_emb: List[float],
+    ) -> BioPerturbationContrastResult:
+        """
+        Evaluates paired KO(diseased) + OE(healthy) single-cell perturbation embeddings
+        along the healthy-to-diseased axis (`bio_perturbation_reversion_contrast`),
+        rejecting unidirectional passive inflammatory decoys.
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT ko_restoration_proj, oe_pathogenesis_proj, off_axis_drift,
+                           directional_concordance, bidirectional_causal_score,
+                           is_causal_driver, is_passive_decoy_pattern,
+                           perturbation_verdict, pgpt_sketch_64b
+                    FROM bio_perturbation_reversion_contrast(%s::real[], %s::real[], %s::real[], %s::real[]);
+                    """,
+                    (healthy_centroid, diseased_centroid, ko_diseased_emb, oe_healthy_emb),
+                )
+                r = cur.fetchone()
+                return BioPerturbationContrastResult(
+                    ko_restoration_proj=float(r[0]),
+                    oe_pathogenesis_proj=float(r[1]),
+                    off_axis_drift=float(r[2]),
+                    directional_concordance=float(r[3]),
+                    bidirectional_causal_score=float(r[4]),
+                    is_causal_driver=bool(r[5]),
+                    is_passive_decoy_pattern=bool(r[6]),
+                    perturbation_verdict=r[7],
+                    pgpt_sketch_64b=bytes(r[8]),
+                )
 
+    def calibrate_decoy_fisher(
+        self,
+        scores: List[float],
+        is_positive: List[bool],
+        is_decoy: List[bool],
+        threshold: float = 0.25,
+    ) -> BioDecoyCalibrationResult:
+        """
+        Runs exact one-sided Fisher enrichment & planted-decoy pass-rate calibration
+        (`bio_decoy_fisher_calibration`), recommending an honest pillar weight multiplier.
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT n_evaluated, n_passing, positive_base_rate,
+                           positive_pass_precision, decoy_pass_rate,
+                           enrichment_over_base, fisher_one_sided_p,
+                           recommended_weight_scale, calibration_verdict
+                    FROM bio_decoy_fisher_calibration(%s::float8[], %s::boolean[], %s::boolean[], %s::float8);
+                    """,
+                    (scores, is_positive, is_decoy, threshold),
+                )
+                r = cur.fetchone()
+                return BioDecoyCalibrationResult(
+                    n_evaluated=int(r[0]),
+                    n_passing=int(r[1]),
+                    positive_base_rate=float(r[2]),
+                    positive_pass_precision=float(r[3]),
+                    decoy_pass_rate=float(r[4]),
+                    enrichment_over_base=float(r[5]),
+                    fisher_one_sided_p=float(r[6]),
+                    recommended_weight_scale=float(r[7]),
+                    calibration_verdict=r[8],
+                )
 
+    def audit_rank_sensitivity(
+        self,
+        gene_symbols: List[str],
+        pillar_scores_flat: List[float],
+        n_pillars: int,
+        base_weights: List[float],
+        top_k: int = 100,
+        n_perturbations: int = 100,
+        max_jitter_frac: float = 0.35,
+    ) -> List[BioSensitivityRankResult]:
+        """
+        Runs Monte Carlo weight-perturbation sensitivity analysis (`bio_rank_sensitivity_audit`)
+        across `n_perturbations` trials inside PostgreSQL.
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT gene_symbol, base_score, base_rank, median_perturbed_rank,
+                           max_rank_displacement, top_k_survival_fraction, is_robust_top_k
+                    FROM bio_rank_sensitivity_audit(%s::text[], %s::float8[], %s, %s::float8[], %s, %s, %s);
+                    """,
+                    (
+                        gene_symbols,
+                        pillar_scores_flat,
+                        n_pillars,
+                        base_weights,
+                        top_k,
+                        n_perturbations,
+                        max_jitter_frac,
+                    ),
+                )
+                return [
+                    BioSensitivityRankResult(
+                        gene_symbol=r[0],
+                        base_score=float(r[1]),
+                        base_rank=int(r[2]),
+                        median_perturbed_rank=int(r[3]),
+                        max_rank_displacement=int(r[4]),
+                        top_k_survival_fraction=float(r[5]),
+                        is_robust_top_k=bool(r[6]),
+                    )
+                    for r in cur.fetchall()
+                ]
 
+    def query_efo_indication_targets(
+        self,
+        efo_id: str = "EFO_0003767",
+        licensed_only: bool = False,
+        max_promiscuity: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """
+        Queries the official `bio_efo_indication_targets` catalog joined with `bio_gene_hygiene_masks`
+        to enforce indication-specific drug licensing and prevent off-indication / pan-essential traps.
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT t.gene_symbol, t.drug_name, t.max_clinical_phase,
+                           t.license_mentions_indication, t.mechanism_of_action,
+                           t.target_promiscuity_count, t.trial_outcome,
+                           COALESCE(h.is_pan_essential, false) AS is_pan_essential,
+                           COALESCE(h.is_passive_inflammation_decoy, false) AS is_decoy
+                    FROM bio_efo_indication_targets t
+                    LEFT JOIN bio_gene_hygiene_masks h ON h.gene_symbol = t.gene_symbol
+                    WHERE t.efo_id = %s
+                      AND (NOT %s OR t.license_mentions_indication = true)
+                      AND t.target_promiscuity_count <= %s
+                    ORDER BY t.license_mentions_indication DESC, t.max_clinical_phase DESC, t.gene_symbol ASC;
+                    """,
+                    (efo_id, licensed_only, max_promiscuity),
+                )
+                return [
+                    {
+                        "gene_symbol": r[0],
+                        "drug_name": r[1],
+                        "max_clinical_phase": int(r[2]),
+                        "license_mentions_indication": bool(r[3]),
+                        "mechanism_of_action": r[4],
+                        "target_promiscuity_count": int(r[5]),
+                        "trial_outcome": r[6],
+                        "is_pan_essential": bool(r[7]),
+                        "is_decoy": bool(r[8]),
+                    }
+                    for r in cur.fetchall()
+                ]
 
+    # ------------------------------------------------------------------
+    # Layer 27: Multi-State Binder Counter-Screening & Air-Gapped MS/MS
+    # ------------------------------------------------------------------
+    def counterscreen_binder(
+        self,
+        on_target_pdb: str,
+        off_target_pdbs: Optional[List[str]] = None,
+        binder_chain: str = "B",
+        hotspot_chain: str = "A",
+        hotspot_residues: Optional[List[int]] = None,
+        tm_belt_z: Optional[tuple] = None,
+        mask_truncation_scars: bool = True,
+        max_cb_contact_a: float = 8.5,
+    ) -> BioBinderCounterscreenResult:
+        """
+        Boundary-ingests PDB structures into `BioStructure` (`bio_parse_pdb_structure`),
+        composes `BioResidueMask` (`|` union over transmembrane belts & truncation scars),
+        and executes `bio_counterscreen_binder` in a single SQL query.
+        """
+        off_pdbs = off_target_pdbs or []
+        hot_res = hotspot_residues or []
+        has_tm = tm_belt_z is not None
+        z_lo = float(tm_belt_z[0]) if has_tm else 0.0
+        z_hi = float(tm_belt_z[1]) if has_tm else 0.0
 
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH parsed AS (
+                        SELECT
+                            bio_parse_pdb_structure(%s) AS st_on,
+                            ARRAY(
+                                SELECT bio_parse_pdb_structure(p)
+                                FROM unnest(%s::text[]) AS p
+                            ) AS st_offs
+                    ),
+                    masks AS (
+                        SELECT
+                            p.st_on,
+                            p.st_offs,
+                            bio_mask_residues(%s, %s::integer[]) AS hot_mask,
+                            (
+                                CASE WHEN %s
+                                     THEN bio_mask_transmembrane_belt(p.st_on, %s, %s, 0.15)
+                                     ELSE bio_mask_residues('A', ARRAY[]::integer[])
+                                END
+                                |
+                                CASE WHEN %s
+                                     THEN bio_mask_truncation_scar(p.st_on, 6.5)
+                                     ELSE bio_mask_residues('A', ARRAY[]::integer[])
+                                END
+                            ) AS forb_mask
+                        FROM parsed p
+                    )
+                    SELECT cs.hotspot_cb_contacts, cs.total_interface_contacts,
+                           cs.hotspot_contact_share, cs.closest_hotspot_cb_dist_a,
+                           cs.forbidden_surface_contacts, cs.forbidden_contact_share,
+                           cs.on_target_ipsae, cs.on_target_minipae_a,
+                           cs.max_off_target_ipsae, cs.selectivity_delta_ipsae,
+                           cs.interface_hbonds, cs.interface_buns,
+                           cs.passes_counterscreen_gate, cs.triage_verdict,
+                           cs.pgbc_sketch_64b
+                    FROM masks m,
+                    LATERAL bio_counterscreen_binder(
+                        m.st_on, m.st_offs, %s, m.hot_mask, m.forb_mask, %s
+                    ) cs;
+                    """,
+                    (
+                        on_target_pdb,
+                        off_pdbs,
+                        hotspot_chain,
+                        hot_res,
+                        has_tm,
+                        z_lo,
+                        z_hi,
+                        mask_truncation_scars,
+                        binder_chain,
+                        max_cb_contact_a,
+                    ),
+                )
+                r = cur.fetchone()
+                return BioBinderCounterscreenResult(
+                    hotspot_cb_contacts=int(r[0]),
+                    total_interface_contacts=int(r[1]),
+                    hotspot_contact_share=float(r[2]),
+                    closest_hotspot_cb_dist_a=float(r[3]),
+                    forbidden_surface_contacts=int(r[4]),
+                    forbidden_contact_share=float(r[5]),
+                    on_target_ipsae=float(r[6]),
+                    on_target_minipae_a=float(r[7]),
+                    max_off_target_ipsae=float(r[8]),
+                    selectivity_delta_ipsae=float(r[9]),
+                    interface_hbonds=int(r[10]),
+                    interface_buns=int(r[11]),
+                    passes_counterscreen_gate=bool(r[12]),
+                    triage_verdict=r[13],
+                    pgbc_sketch_64b=bytes(r[14]),
+                )
 
-
-
-
-
+    def dereplicate_mgf_against_smiles(
+        self,
+        mgf_text: str,
+        candidates: List[Dict[str, str]],
+        adduct: str = "[M+H]+",
+        ppm_tolerance: float = 20.0,
+        top_k_per_spectrum: int = 3,
+    ) -> List[BioMsmsDereplicationResult]:
+        """
+        Air-gapped small-molecule MS/MS dereplication: ingests MGF spectra (`parse_mgf_text`),
+        predicts in-silico MS2 spectra for candidate SMILES (`parse_smiles` -> `bio_predict_mol_ms2_spectrum`),
+        prefilters via 256-bit `POPCNT` sketches, and ranks hits via GNPS Modified Cosine (`bio_msms_modified_cosine`).
+        """
+        cand_ids = [c["id"] for c in candidates]
+        cand_smiles = [c["smiles"] for c in candidates]
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH obs AS (
+                        SELECT * FROM parse_mgf_text(%s)
+                    ),
+                    cands AS (
+                        SELECT u.cand_id, u.smi, pred.precursor_mz, pred.spectrum, pred.fastscan_32b
+                        FROM unnest(%s::text[], %s::text[]) AS u(cand_id, smi),
+                        LATERAL bio_predict_mol_ms2_spectrum(parse_smiles(u.smi), %s) pred
+                    ),
+                    scored AS (
+                        SELECT
+                            o.spectrum_id,
+                            c.cand_id,
+                            c.smi,
+                            o.precursor_mz AS obs_mz,
+                            c.precursor_mz AS pred_mz,
+                            bio_msms_sketch_similarity(o.fastscan_32b, c.fastscan_32b) AS sketch_sim,
+                            mc.modified_cosine,
+                            mc.direct_cosine,
+                            mc.matched_peaks,
+                            mc.direct_matched_peaks,
+                            mc.neutral_loss_matched_peaks,
+                            mc.precursor_mass_shift_da,
+                            mc.dereplication_verdict,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY o.spectrum_id
+                                ORDER BY mc.modified_cosine DESC,
+                                         bio_msms_sketch_similarity(o.fastscan_32b, c.fastscan_32b) DESC
+                            ) AS rk
+                        FROM obs o
+                        CROSS JOIN cands c
+                        CROSS JOIN LATERAL bio_msms_modified_cosine(
+                            o.spectrum, c.spectrum, o.precursor_mz, c.precursor_mz, %s, 0.5
+                        ) mc
+                    )
+                    SELECT spectrum_id, cand_id, smi, obs_mz, pred_mz, sketch_sim,
+                           modified_cosine, direct_cosine, matched_peaks,
+                           direct_matched_peaks, neutral_loss_matched_peaks,
+                           precursor_mass_shift_da, dereplication_verdict
+                    FROM scored
+                    WHERE rk <= %s
+                    ORDER BY spectrum_id ASC, rk ASC;
+                    """,
+                    (mgf_text, cand_ids, cand_smiles, adduct, ppm_tolerance, top_k_per_spectrum),
+                )
+                return [
+                    BioMsmsDereplicationResult(
+                        spectrum_id=r[0],
+                        candidate_id=r[1],
+                        smiles=r[2],
+                        obs_precursor_mz=float(r[3]),
+                        pred_precursor_mz=float(r[4]),
+                        sketch_similarity=float(r[5]),
+                        modified_cosine=float(r[6]),
+                        direct_cosine=float(r[7]),
+                        matched_peaks=int(r[8]),
+                        direct_matched_peaks=int(r[9]),
+                        neutral_loss_matched_peaks=int(r[10]),
+                        precursor_mass_shift_da=float(r[11]),
+                        dereplication_verdict=r[12],
+                    )
+                    for r in cur.fetchall()
+                ]
 

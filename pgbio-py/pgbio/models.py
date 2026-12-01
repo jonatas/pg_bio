@@ -355,13 +355,75 @@ class BioAllostericPathwayResult:
     packed_pgal: bytes
 
 
+@dataclass
+class BioPerturbationContrastResult:
+    ko_restoration_proj: float
+    oe_pathogenesis_proj: float
+    off_axis_drift: float
+    directional_concordance: float
+    bidirectional_causal_score: float
+    is_causal_driver: bool
+    is_passive_decoy_pattern: bool
+    perturbation_verdict: str
+    pgpt_sketch_64b: bytes
 
 
+@dataclass
+class BioDecoyCalibrationResult:
+    n_evaluated: int
+    n_passing: int
+    positive_base_rate: float
+    positive_pass_precision: float
+    decoy_pass_rate: float
+    enrichment_over_base: float
+    fisher_one_sided_p: float
+    recommended_weight_scale: float
+    calibration_verdict: str
 
 
+@dataclass
+class BioSensitivityRankResult:
+    gene_symbol: str
+    base_score: float
+    base_rank: int
+    median_perturbed_rank: int
+    max_rank_displacement: int
+    top_k_survival_fraction: float
+    is_robust_top_k: bool
 
 
+@dataclass
+class BioBinderCounterscreenResult:
+    hotspot_cb_contacts: int
+    total_interface_contacts: int
+    hotspot_contact_share: float
+    closest_hotspot_cb_dist_a: float
+    forbidden_surface_contacts: int
+    forbidden_contact_share: float
+    on_target_ipsae: float
+    on_target_minipae_a: float
+    max_off_target_ipsae: float
+    selectivity_delta_ipsae: float
+    interface_hbonds: int
+    interface_buns: int
+    passes_counterscreen_gate: bool
+    triage_verdict: str
+    pgbc_sketch_64b: bytes
 
 
-
+@dataclass
+class BioMsmsDereplicationResult:
+    spectrum_id: str
+    candidate_id: str
+    smiles: str
+    obs_precursor_mz: float
+    pred_precursor_mz: float
+    sketch_similarity: float
+    modified_cosine: float
+    direct_cosine: float
+    matched_peaks: int
+    direct_matched_peaks: int
+    neutral_loss_matched_peaks: int
+    precursor_mass_shift_da: float
+    dereplication_verdict: str
 

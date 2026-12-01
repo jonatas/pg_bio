@@ -1,0 +1,34 @@
+{
+  "layer26_csr_pseudobulk_and_donor_de": {
+    "cells": 20000,
+    "donors": 80,
+    "pg_bio_ms": 505.263,
+    "python_numpy_ms": 791.601,
+    "speedup_x": 1.57,
+    "replicated_genes_detected": 1
+  },
+  "layer26_g128_perturbation_and_100x_sensitivity": {
+    "genes": 1000,
+    "embedding_dim": 1280,
+    "monte_carlo_trials": 100,
+    "pg_bio_ms": 10.598,
+    "python_numpy_ms": 430.974,
+    "speedup_x": 40.67,
+    "robust_top100_count": 100
+  },
+  "layer27_3state_binder_counterscreen": {
+    "designs": 200,
+    "states_per_design": 3,
+    "pg_bio_ms": 10.892,
+    "python_numpy_ms": 71.287,
+    "speedup_x": 6.54,
+    "passing_designs": 0
+  },
+  "layer27_airgapped_msms_modified_cosine_50k": {
+    "pairs_evaluated": 50000,
+    "pg_bio_fastscan_plus_modcos_ms": 6.813,
+    "python_numpy_ms": 636.229,
+    "speedup_x": 93.39,
+    "dereplicated_hits": 100
+  }
+}
