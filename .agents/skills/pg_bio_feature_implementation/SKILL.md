@@ -5,7 +5,13 @@ description: Guides the implementation of new features or GitHub issues for the 
 
 # Feature Implementation Guidelines for pg_bio
 
-You have been invoked to implement a new feature (often from a GitHub issue) for the `pg_bio` PostgreSQL extension. Because `pg_bio` operates at the bleeding edge of database performance, systems engineering, and bioinformatics, you must strictly follow this 5-phase lifecycle for every feature you build.
+You have been invoked to implement a new feature (often from a GitHub issue) for the `pg_bio` PostgreSQL extension. Because `pg_bio` operates at the bleeding edge of database performance, systems engineering, and bioinformatics, you must strictly follow this lifecycle for every feature you build.
+
+## Phase 0: Production SQL-First Grammar, Extension Catalog & Metadata Design
+Before writing any Rust code, design the SQL surface so it feels native to PostgreSQL (never an RPC wrapper around raw ASCII `PDB`/`FASTA` strings):
+1. **Boundary-Only Parsing & Two-Tier Metadata:** Parse raw file formats only at ingestion (`bio_parse_pdb` / `bio_parse_mmcif` $\rightarrow$ `BioStructure`). Keep hot scan columns `< 2,000 B` (zero-TOAST) and place large structured metadata (`"PGST"` `STORAGE EXTERNAL`, experimental assemblies, trajectories) in 1:1 sidecar tables registered in the extension catalog.
+2. **Official Extension Catalog (`pgrx::extension_sql!`):** Store empirical constants, reference geometries, selector bitmasks, and benchmark fixtures in official extension catalog tables (`bio_bond_valence_params`, `bio_ideal_polyhedra`, `bio_reference_shells`) rather than hardcoding magic floats or hidden chemical filters in Rust.
+3. **Composable Aggregates + Prescriptive Scientist DSL:** Expose both low-level relational primitives (`BioVec3` `<->`, `#[pg_aggregate]` functions working with `GROUP BY` / `FILTER` / `HAVING`) **and** high-level composable DSL helpers (`shell.water()`, `shell.protein_sidechains()`, `metal.zn(2)`, `(s).without(shell.water()).cone()`) for common scientific workflows.
 
 ## Phase 1: Rust Implementation (`pgrx`)
 1. Implement the feature in `src/lib.rs` (or the appropriate Rust module).

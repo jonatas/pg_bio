@@ -84,7 +84,8 @@ Launch two sub-agents in parallel to scan:
 Rank candidate ideas by:
 * **Scientific Impact**: Does it eliminate wet-lab or discovery false positives (e.g., dead binders, split hydrophobic cores, steric clashes, anisotropic embeddings)?
 * **Systems Advantage ("Compute to the Data")**: Can it run in compiled Rust + hardware SIMD (`NEON` / `AVX2`) or native PostgreSQL index access methods (GiST, PRISM, 16-byte register Fastscan, inline `BioVecInt8G128` varlena) inside shared buffers?
-* **Theory Proof**: Write a small deterministic unit test inside `#[cfg(any(test, feature = "pg_test"))]` and run `cargo pgrx test pg18 <test_name>` to prove the mathematical invariant (e.g., exact antisymmetry, unit L2 norm, zero TOAST size, or recall gain).
+* **Production SQL-First & Scientist DSL Design**: Never build monolithic RPC functions that parse raw `pdb_text` strings or hide chemical `WHERE` rules inside Rust. Separate hot `< 2,000 B` inline columns from cold `STORAGE EXTERNAL` structured metadata, store empirical parameters/fixtures in official `pg_bio` extension catalog tables, and pair `#[pg_aggregate]` primitives with composable Scientist DSL helpers (e.g., `shell.water()`, `(s).without(shell.water()).cone()`).
+* **Theory Proof**: Write a small deterministic unit test inside `#[cfg(any(test, feature = "pg_test"))]` (using SQL `VALUES` or official catalog reference fixtures—not raw 80-column PDB blobs!) and run `cargo pgrx test pg18 <test_name>` to prove the mathematical invariant (e.g., exact antisymmetry, unit L2 norm, zero TOAST size, or recall gain).
 
 ### Stage 4: Isolated Git Worktree Implementation (`pg_bio_feature_implementation`)
 Never pollute `main` with experimental code. Create or use an isolated git worktree under `/Users/jonatas/code/pg_bio/.worktrees/<slug>`:
@@ -112,7 +113,7 @@ When the theory test passes and benchmarks show clear scientific and systems gai
 When the feature is merged (or ready for publication alongside the PR):
 1. Follow [`pg_bio_blog_writer`](../pg_bio_blog_writer/SKILL.md) to craft an original, technically rigorous post in `/Users/jonatas/code/ideia.me/_posts/YYYY-MM-DD-<slug>.md` tying the new bioinformatics research + PostgreSQL Rust/SIMD internals to real discoveries in `bio_demo`.
 2. Download local `.pdb` structures to `/Users/jonatas/code/ideia.me/assets/models/` for interactive side-by-side 3Dmol.js viewers with chemistry-teaching buttons.
-3. Register the post in `/Users/jonatas/code/bio-pipelines/base/discovery_routes.py` (`IDEIAME_BLOG_POSTS`) and cross-link it in `/Users/jonatas/code/ideia.me/_includes/pg_bio_promo.md`.
+3. Register the post in `/Users/jonatas/code/bio-pipelines/base/discovery_routes.py` (`IDEIAME_BLOG_POSTS`), add the blog + companion `experiments/<NN>_<slug>.ipynb` notebook to `/Users/jonatas/code/bio-pipelines/base/pipeline_dossiers.py` (`PIPELINE_BLOG_REGISTRY` & `COMPANION_EXPERIMENTS_MAP`), backfill any newly spawned/pending pipelines (`--list-pending`) with rich LLM domain descriptions, and run `PYTHONPATH=/Users/jonatas/code/bio-pipelines/base /Users/jonatas/code/bio-pipelines/.venv/bin/python3 /Users/jonatas/code/bio-pipelines/base/pipeline_dossiers.py --llm --write-notebooks --list-pending` so PostgreSQL (`bio_pipeline_dossiers`) and `/Users/jonatas/code/bio-pipelines/notebooks/*.ipynb` stay continuously up to date for scientists. Also cross-link the post in `/Users/jonatas/code/ideia.me/_includes/pg_bio_promo.md`.
 
 ### Stage 7: Enqueue & Scaffold Video Episode (`pg_bio_tutor_and_video`)
 1. Insert a backlog task into `public.pg_bio_video_backlog` (and `data/research_ledger.json`) via `manage_research_ledger.py enqueue-video`.
