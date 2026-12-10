@@ -20604,6 +20604,1837 @@ END $$;
     ]
 );
 
+// =====================================================================
+// LAYER 28: DIRECT PRISM 8KB PAGE DECODER, SOAR TOPOLOGY & 3D MANIFOLD
+// =====================================================================
+
+/// Composable 3D coordinate vector (`BioVec3`) for molecular & index-manifold geometry.
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct BioVec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_vec3(x: f64, y: f64, z: f64) -> BioVec3 {
+    BioVec3 { x, y, z }
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn vec_x(v: BioVec3) -> f64 {
+    v.x
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn vec_y(v: BioVec3) -> f64 {
+    v.y
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn vec_z(v: BioVec3) -> f64 {
+    v.z
+}
+
+#[pg_operator(immutable, parallel_safe)]
+#[opname(<->)]
+pub fn bio_vec3_distance(a: BioVec3, b: BioVec3) -> f64 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    let dz = a.z - b.z;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+#[pg_operator(immutable, parallel_safe)]
+#[opname(+)]
+pub fn bio_vec3_add(a: BioVec3, b: BioVec3) -> BioVec3 {
+    BioVec3 {
+        x: a.x + b.x,
+        y: a.y + b.y,
+        z: a.z + b.z,
+    }
+}
+
+#[pg_operator(immutable, parallel_safe)]
+#[opname(-)]
+pub fn bio_vec3_sub(a: BioVec3, b: BioVec3) -> BioVec3 {
+    BioVec3 {
+        x: a.x - b.x,
+        y: a.y - b.y,
+        z: a.z - b.z,
+    }
+}
+
+const PRISM_META_MAGIC: u32 = 0x5052_4907; // "PRI\x07"
+const PRISM_CENTROID_MAGIC: u16 = 0x4D43; // "CM"
+const PRISM_POSTING_MAGIC: u16 = 0x4D50; // "PM"
+const PRISM_INVALID_BLKNO: u32 = 0xFFFF_FFFF;
+const PRISM_FASTSCAN_PERM: [usize; 16] = [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
+
+#[derive(Clone, Debug)]
+struct PrismMetaDecoded {
+    dim: usize,
+    nlevels: u8,
+    metric_code: u8,
+    root_blkno: u32,
+    first_posting_blkno: u32,
+    nlist: u32,
+    centroid_pages: u32,
+    total_blocks: u32,
+    fan_out: u8,
+    rabitq_seed: u64,
+    global_mean: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+struct PrismLeafRoute {
+    cluster_id: i32,
+    parent_l0: i32,
+    head_blkno: u32,
+    routing_f_error: f32,
+    centroid_1bit_code: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+struct PrismPostingMember {
+    heap_blkno: u32,
+    heap_offset: u16,
+    f_add: f32,
+    _f_rescale: f32,
+    f_error: f32,
+    code_1bit: Vec<u8>,
+}
+
+#[inline]
+unsafe fn prism_read_page_8k(rel: pg_sys::Relation, blkno: u32, out: &mut [u8; 8192]) -> bool {
+    pg_sys::check_for_interrupts!();
+    let buf = pg_sys::ReadBuffer(rel, blkno);
+    if !pg_sys::BufferIsValid(buf) {
+        return false;
+    }
+    pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
+    let page_ptr = pg_sys::BufferGetPage(buf) as *const u8;
+    let page_sz = pg_sys::BufferGetPageSize(buf);
+    let copy_len = page_sz.min(8192);
+    if !page_ptr.is_null() && copy_len == 8192 {
+        std::ptr::copy_nonoverlapping(page_ptr, out.as_mut_ptr(), 8192);
+        pg_sys::UnlockReleaseBuffer(buf);
+        true
+    } else {
+        pg_sys::UnlockReleaseBuffer(buf);
+        false
+    }
+}
+
+#[inline]
+fn prism_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+fn prism_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn prism_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[inline]
+fn prism_f32_le(buf: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// Unpacks a single 32-lane PRISM SIMD `fastscan` nibble-transposed block back into `count` (<= 32)
+/// individual `code_bytes`-length 1-bit RaBitQ byte vectors (exact inverse of `_vs_fastscan_pack_codes`).
+fn prism_unpack_fastscan_batch32(packed: &[u8], count: usize, dim: usize) -> Vec<Vec<u8>> {
+    let n_lanes = count.min(32);
+    let code_bytes = (dim + 7) >> 3;
+    let needed = code_bytes * 32;
+    if n_lanes == 0 || code_bytes == 0 || packed.len() < needed {
+        return vec![vec![0u8; code_bytes]; n_lanes];
+    }
+    let mut out = vec![vec![0u8; code_bytes]; n_lanes];
+    let mut lo_nib = [0u8; 32];
+    let mut hi_nib = [0u8; 32];
+    for col in 0..code_bytes {
+        let g = &packed[col * 32..(col + 1) * 32];
+        for k in 0..16 {
+            let p = PRISM_FASTSCAN_PERM[k];
+            let b_lo = g[k];
+            lo_nib[p] = b_lo & 0x0F;
+            lo_nib[p + 16] = b_lo >> 4;
+            let b_hi = g[16 + k];
+            hi_nib[p] = b_hi & 0x0F;
+            hi_nib[p + 16] = b_hi >> 4;
+        }
+        for lane in 0..n_lanes {
+            out[lane][col] = lo_nib[lane] | (hi_nib[lane] << 4);
+        }
+    }
+    out
+}
+
+unsafe fn prism_open_and_decode_meta(
+    index_oid: pg_sys::Oid,
+) -> Result<(pg_sys::Relation, PrismMetaDecoded), String> {
+    let rel = pg_sys::index_open(index_oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    if rel.is_null() {
+        return Err("Failed to open index relation".to_string());
+    }
+    let nblocks =
+        pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM);
+    if nblocks == 0 {
+        pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        return Err("PRISM index relation has 0 blocks".to_string());
+    }
+    let mut page = [0u8; 8192];
+    if !prism_read_page_8k(rel, 0, &mut page) {
+        pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        return Err("Failed to read PRISM metapage (block 0)".to_string());
+    }
+    let sp = prism_u16_le(&page, 16) as usize;
+    if sp < 24 || sp + 40 > 8192 {
+        pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        return Err(format!("Invalid pd_special={} on PRISM block 0", sp));
+    }
+    let magic = prism_u32_le(&page, sp);
+    if magic != PRISM_META_MAGIC {
+        pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        return Err(format!(
+            "Relation is not a supported PRISM 0.2.x index (magic=0x{:08x}, expected 0x{:08x})",
+            magic, PRISM_META_MAGIC
+        ));
+    }
+    let dim = prism_u16_le(&page, sp + 4) as usize;
+    let nlevels = page[sp + 6];
+    let root_blkno = prism_u32_le(&page, sp + 8);
+    let first_posting_blkno = prism_u32_le(&page, sp + 12);
+    let nlist = prism_u32_le(&page, sp + 16);
+    let centroid_pages = prism_u32_le(&page, sp + 20);
+    let metric_code = page[sp + 24];
+    let fan_out = page[sp + 25];
+    let rabitq_seed = prism_u64_le(&page, sp + 32);
+
+    let mut global_mean = Vec::with_capacity(dim);
+    if dim > 0 && sp + 40 + dim * 4 <= 8192 {
+        let base = sp + 40;
+        for d in 0..dim {
+            global_mean.push(prism_f32_le(&page, base + d * 4));
+        }
+    } else {
+        global_mean.resize(dim, 0.0f32);
+    }
+
+    Ok((
+        rel,
+        PrismMetaDecoded {
+            dim,
+            nlevels,
+            metric_code,
+            root_blkno,
+            first_posting_blkno,
+            nlist,
+            centroid_pages,
+            total_blocks: nblocks,
+            fan_out,
+            rabitq_seed,
+            global_mean,
+        },
+    ))
+}
+
+#[derive(Clone)]
+struct RawCentroidNodeEntry {
+    child_blkno: u32,
+    is_leaf: bool,
+    f_error: f32,
+    code_1bit: Option<Vec<u8>>,
+}
+
+/// Reads a sibling chain of PRISM centroid pages (`next_blkno`) and extracts every entry in order.
+unsafe fn prism_read_centroid_sibling_chain(
+    rel: pg_sys::Relation,
+    start_blkno: u32,
+    meta: &PrismMetaDecoded,
+    want_codes: bool,
+) -> Vec<RawCentroidNodeEntry> {
+    let mut out = Vec::new();
+    if start_blkno == PRISM_INVALID_BLKNO || start_blkno >= meta.total_blocks {
+        return out;
+    }
+    let code_batch_bytes = ((meta.dim * 4) + 28) & !31;
+    let fastscan_stride = code_batch_bytes + 512;
+    let mut blk = start_blkno;
+    let mut visited = 0usize;
+    let mut page = [0u8; 8192];
+
+    while blk != PRISM_INVALID_BLKNO && blk < meta.total_blocks && visited < 65536 {
+        visited += 1;
+        if !prism_read_page_8k(rel, blk, &mut page) {
+            break;
+        }
+        let sp = prism_u16_le(&page, 16) as usize;
+        if sp < 24 || sp + 10 > 8192 {
+            break;
+        }
+        if prism_u16_le(&page, sp + 8) != PRISM_CENTROID_MAGIC {
+            break;
+        }
+        let next_blk = prism_u32_le(&page, sp);
+        let cnt = prism_u16_le(&page, sp + 4) as usize;
+        let lvl = page[sp + 6];
+        let fmt = page[sp + 7] & 0x03;
+        let is_leaf_lvl = meta.nlevels == 0 || lvl + 1 >= meta.nlevels;
+
+        if fmt == 3 {
+            // Fastscan centroid format (`32` centroids per batch)
+            let n_batches = (cnt + 31) >> 5;
+            for b in 0..n_batches {
+                let base = 24 + b * fastscan_stride;
+                if base + 512 > sp {
+                    break;
+                }
+                let lanes = (cnt - b * 32).min(32);
+                let unpacked_codes = if want_codes && base + fastscan_stride <= sp {
+                    Some(prism_unpack_fastscan_batch32(
+                        &page[base + 512..base + 512 + code_batch_bytes],
+                        lanes,
+                        meta.dim,
+                    ))
+                } else {
+                    None
+                };
+                for lane in 0..lanes {
+                    let child_blkno = prism_u32_le(&page, base + lane * 4);
+                    let f_error = prism_f32_le(&page, base + 384 + lane * 4);
+                    let code_1bit = unpacked_codes.as_ref().map(|v| v[lane].clone());
+                    out.push(RawCentroidNodeEntry {
+                        child_blkno,
+                        is_leaf: is_leaf_lvl,
+                        f_error,
+                        code_1bit,
+                    });
+                }
+            }
+        } else {
+            // Non-fastscan centroid page (`8`-byte descriptor array at `page + 24`)
+            for idx in 0..cnt {
+                let d_off = 24 + idx * 8;
+                if d_off + 8 > sp {
+                    break;
+                }
+                let child_blkno = prism_u32_le(&page, d_off);
+                let e_flags = prism_u16_le(&page, d_off + 6);
+                let is_leaf = is_leaf_lvl || ((e_flags & 1) != 0);
+                out.push(RawCentroidNodeEntry {
+                    child_blkno,
+                    is_leaf,
+                    f_error: 0.0,
+                    code_1bit: None,
+                });
+            }
+        }
+        blk = next_blk;
+    }
+    out
+}
+
+/// Walks the PRISM routing tree from `root_blkno` down to leaf level, mapping every leaf cluster's
+/// `head_blkno`, `parent_l0` super-centroid index, and optional 1-bit `fastscan` centroid code.
+unsafe fn prism_collect_leaf_routes(
+    rel: pg_sys::Relation,
+    meta: &PrismMetaDecoded,
+    want_codes: bool,
+) -> (usize, Vec<PrismLeafRoute>) {
+    if meta.root_blkno == PRISM_INVALID_BLKNO || meta.dim == 0 {
+        return (0, Vec::new());
+    }
+    let root_entries = prism_read_centroid_sibling_chain(rel, meta.root_blkno, meta, want_codes);
+    let mut leaves = Vec::with_capacity(meta.nlist as usize);
+
+    fn descend_subtree(
+        rel: pg_sys::Relation,
+        blkno: u32,
+        parent_l0: i32,
+        meta: &PrismMetaDecoded,
+        want_codes: bool,
+        leaves_out: &mut Vec<PrismLeafRoute>,
+        depth_guard: u8,
+    ) {
+        if depth_guard > 8 || blkno == PRISM_INVALID_BLKNO {
+            return;
+        }
+        let nodes = unsafe { prism_read_centroid_sibling_chain(rel, blkno, meta, want_codes) };
+        for node in nodes {
+            if node.child_blkno == PRISM_INVALID_BLKNO {
+                continue;
+            }
+            if node.is_leaf {
+                let next_cid = leaves_out.len() as i32;
+                leaves_out.push(PrismLeafRoute {
+                    cluster_id: next_cid,
+                    parent_l0,
+                    head_blkno: node.child_blkno,
+                    routing_f_error: node.f_error,
+                    centroid_1bit_code: node.code_1bit,
+                });
+            } else {
+                descend_subtree(
+                    rel,
+                    node.child_blkno,
+                    parent_l0,
+                    meta,
+                    want_codes,
+                    leaves_out,
+                    depth_guard + 1,
+                );
+            }
+        }
+    }
+
+    let n_l0 = if meta.nlevels <= 1 {
+        for node in root_entries {
+            if node.child_blkno != PRISM_INVALID_BLKNO {
+                let cid = leaves.len() as i32;
+                leaves.push(PrismLeafRoute {
+                    cluster_id: cid,
+                    parent_l0: 0,
+                    head_blkno: node.child_blkno,
+                    routing_f_error: node.f_error,
+                    centroid_1bit_code: node.code_1bit,
+                });
+            }
+        }
+        1usize
+    } else {
+        let len_l0 = root_entries.len();
+        for (l0_idx, root_node) in root_entries.into_iter().enumerate() {
+            if root_node.child_blkno != PRISM_INVALID_BLKNO {
+                descend_subtree(
+                    rel,
+                    root_node.child_blkno,
+                    l0_idx as i32,
+                    meta,
+                    want_codes,
+                    &mut leaves,
+                    1,
+                );
+            }
+        }
+        len_l0
+    };
+    (n_l0, leaves)
+}
+
+#[inline]
+fn prism_posting_ref_bytes_on_page(dim: usize, flags: u16) -> Option<usize> {
+    let ref_mode = flags & 0x03;
+    if ref_mode == 0 {
+        return Some(0);
+    }
+    let ref_aligned = (dim * 4 + 7) & !7;
+    let aos_stride = (((dim + 7) >> 3) + 23) & !3;
+    if ref_mode == 1 {
+        if ref_aligned + aos_stride <= 8144 {
+            Some(ref_aligned)
+        } else {
+            None // Entire page holds reference floats (`2036` floats)
+        }
+    } else if ref_mode == 2 {
+        None // Entire middle page holds reference floats
+    } else {
+        // `ref_mode == 3`: tail of multi-page reference vector
+        let full_pages = (dim + 2035) / 2036;
+        let consumed = full_pages.saturating_sub(1) * 2036;
+        let rem = dim.saturating_sub(consumed).min(2036);
+        Some((rem * 4 + 7) & !7)
+    }
+}
+
+/// Reads the exact uncompressed `float32[dim]` reference centroid stored at the head of a PRISM
+/// posting list (`head_blkno`), plus quick page-level telemetry (`cluster_id`, `next_blkno`, `is_fastscan`).
+unsafe fn prism_read_exact_leaf_centroid(
+    rel: pg_sys::Relation,
+    head_blkno: u32,
+    meta: &PrismMetaDecoded,
+) -> Option<(i32, u32, bool, Vec<f32>, f32, f32)> {
+    if head_blkno == PRISM_INVALID_BLKNO || head_blkno >= meta.total_blocks {
+        return None;
+    }
+    let mut page = [0u8; 8192];
+    if !prism_read_page_8k(rel, head_blkno, &mut page) {
+        return None;
+    }
+    let sp = prism_u16_le(&page, 16) as usize;
+    if sp < 24 || sp + 16 > 8192 || prism_u16_le(&page, sp + 12) != PRISM_POSTING_MAGIC {
+        return None;
+    }
+    let mut next_blk = prism_u32_le(&page, sp);
+    let cluster_id = prism_u32_le(&page, sp + 4) as i32;
+    let cnt = prism_u16_le(&page, sp + 8) as usize;
+    let flags = prism_u16_le(&page, sp + 10);
+    let is_fastscan = (flags & 0x04) != 0;
+
+    let ref_aligned = (meta.dim * 4 + 7) & !7;
+    let aos_stride = (((meta.dim + 7) >> 3) + 23) & !3;
+    let mut centroid = Vec::with_capacity(meta.dim);
+
+    if ref_aligned + aos_stride <= 8144 && 24 + meta.dim * 4 <= sp {
+        for d in 0..meta.dim {
+            centroid.push(prism_f32_le(&page, 24 + d * 4));
+        }
+    } else {
+        // Multi-page reference centroid (`dim > 1984`)
+        let first_n = meta.dim.min(2036);
+        for d in 0..first_n {
+            centroid.push(prism_f32_le(&page, 24 + d * 4));
+        }
+        let mut cur_blk = next_blk;
+        while centroid.len() < meta.dim && cur_blk != PRISM_INVALID_BLKNO && cur_blk < meta.total_blocks {
+            if !prism_read_page_8k(rel, cur_blk, &mut page) {
+                break;
+            }
+            let csp = prism_u16_le(&page, 16) as usize;
+            if csp < 24 || csp + 16 > 8192 || prism_u16_le(&page, csp + 12) != PRISM_POSTING_MAGIC {
+                break;
+            }
+            next_blk = prism_u32_le(&page, csp);
+            let take = (meta.dim - centroid.len()).min(2036);
+            for d in 0..take {
+                centroid.push(prism_f32_le(&page, 24 + d * 4));
+            }
+            cur_blk = next_blk;
+        }
+        centroid.resize(meta.dim, 0.0f32);
+    }
+
+    // Estimate mean member radius (`sqrt(f_add)`) & `f_error` from either head page entries or `next_blk`
+    let mut sum_rad = 0.0f32;
+    let mut sum_err = 0.0f32;
+    let mut n_stat = 0usize;
+
+    let mut sample_from_page = |pg: &[u8; 8192]| {
+        let p_sp = prism_u16_le(pg, 16) as usize;
+        if p_sp < 24 || p_sp + 16 > 8192 || prism_u16_le(pg, p_sp + 12) != PRISM_POSTING_MAGIC {
+            return;
+        }
+        let p_cnt = prism_u16_le(pg, p_sp + 8) as usize;
+        let p_flg = prism_u16_le(pg, p_sp + 10);
+        if p_cnt == 0 || (p_flg & 0x08) != 0 {
+            return;
+        }
+        let Some(r_bytes) = prism_posting_ref_bytes_on_page(meta.dim, p_flg) else {
+            return;
+        };
+        let d_off = 24 + r_bytes;
+        if (p_flg & 0x04) != 0 {
+            let lanes = p_cnt.min(32);
+            if d_off + 580 <= p_sp {
+                let dead_mask = prism_u32_le(pg, d_off + 576);
+                for l in 0..lanes {
+                    if ((dead_mask >> l) & 1) == 0 {
+                        let fa = prism_f32_le(pg, d_off + 192 + l * 4).max(0.0);
+                        let fe = prism_f32_le(pg, d_off + 448 + l * 4).max(0.0);
+                        sum_rad += fa.sqrt();
+                        sum_err += fe;
+                        n_stat += 1;
+                    }
+                }
+            }
+        } else {
+            let lim = p_cnt.min(32);
+            for i in 0..lim {
+                let eb = d_off + i * aos_stride;
+                if eb + 20 > p_sp {
+                    break;
+                }
+                if (pg[eb + 6] & 1) == 0 {
+                    let fa = prism_f32_le(pg, eb + 8).max(0.0);
+                    let fe = prism_f32_le(pg, eb + 16).max(0.0);
+                    sum_rad += fa.sqrt();
+                    sum_err += fe;
+                    n_stat += 1;
+                }
+            }
+        }
+    };
+
+    if cnt > 0 {
+        sample_from_page(&page);
+    } else if next_blk != PRISM_INVALID_BLKNO && next_blk < meta.total_blocks {
+        let mut p2 = [0u8; 8192];
+        if prism_read_page_8k(rel, next_blk, &mut p2) {
+            sample_from_page(&p2);
+        }
+    }
+
+    let mean_rad = if n_stat > 0 { sum_rad / (n_stat as f32) } else { 0.0 };
+    let mean_err = if n_stat > 0 { sum_err / (n_stat as f32) } else { 0.0 };
+    Some((cluster_id, next_blk, is_fastscan, centroid, mean_rad, mean_err))
+}
+
+/// Walks an entire PRISM cluster posting chain (`head_blkno -> next_blkno`), decoding live TIDs,
+/// RaBitQ scalars, and optionally the unpacked 1-bit RaBitQ residual codes (`want_codes`).
+unsafe fn prism_walk_cluster_members(
+    rel: pg_sys::Relation,
+    head_blkno: u32,
+    meta: &PrismMetaDecoded,
+    want_codes: bool,
+    max_members: usize,
+) -> (i32, Vec<PrismPostingMember>) {
+    let mut members = Vec::new();
+    if head_blkno == PRISM_INVALID_BLKNO || head_blkno >= meta.total_blocks || max_members == 0 {
+        return (-1, members);
+    }
+    let code_bytes_per_vec = (meta.dim + 7) >> 3;
+    let batch_code_bytes = ((meta.dim * 4) + 28) & !31;
+    let aos_stride = (code_bytes_per_vec + 23) & !3;
+
+    let mut fs_meta_blocks: Vec<([u8; 580], usize)> = Vec::new();
+    let mut fs_code_stream: Vec<u8> = Vec::new();
+    let mut aos_members: Vec<PrismPostingMember> = Vec::new();
+
+    let mut blk = head_blkno;
+    let mut cluster_id = -1i32;
+    let mut visited = 0usize;
+    let mut live_seen = 0usize;
+    let mut page = [0u8; 8192];
+
+    while blk != PRISM_INVALID_BLKNO && blk < meta.total_blocks && visited < 65536 {
+        visited += 1;
+        if !prism_read_page_8k(rel, blk, &mut page) {
+            break;
+        }
+        let sp = prism_u16_le(&page, 16) as usize;
+        if sp < 24 || sp + 16 > 8192 || prism_u16_le(&page, sp + 12) != PRISM_POSTING_MAGIC {
+            break;
+        }
+        let next_blk = prism_u32_le(&page, sp);
+        if cluster_id < 0 {
+            cluster_id = prism_u32_le(&page, sp + 4) as i32;
+        }
+        let cnt = prism_u16_le(&page, sp + 8) as usize;
+        let flags = prism_u16_le(&page, sp + 10);
+        let code_bytes_on_page = prism_u16_le(&page, sp + 14) as usize;
+
+        if (flags & 0x08) == 0 {
+            if let Some(ref_bytes) = prism_posting_ref_bytes_on_page(meta.dim, flags) {
+                let d_off = 24 + ref_bytes;
+                if (flags & 0x04) != 0 {
+                    // Fastscan page: `ceil(cnt / 32)` 580B metadata blocks + `code_bytes_on_page` stream
+                    let n_meta = (cnt + 31) >> 5;
+                    let meta_end = d_off + n_meta * 580;
+                    if meta_end <= sp {
+                        for b in 0..n_meta {
+                            let lanes = (cnt - b * 32).min(32);
+                            let m_off = d_off + b * 580;
+                            let mut mb = [0u8; 580];
+                            mb.copy_from_slice(&page[m_off..m_off + 580]);
+                            let dead_mask = prism_u32_le(&mb, 576);
+                            for l in 0..lanes {
+                                if ((dead_mask >> l) & 1) == 0 {
+                                    live_seen += 1;
+                                }
+                            }
+                            fs_meta_blocks.push((mb, lanes));
+                        }
+                        if want_codes && code_bytes_on_page > 0 && meta_end + code_bytes_on_page <= sp {
+                            fs_code_stream.extend_from_slice(&page[meta_end..meta_end + code_bytes_on_page]);
+                        }
+                    }
+                } else {
+                    // AOS page: `cnt` entries of `aos_stride` bytes
+                    for i in 0..cnt {
+                        let eb = d_off + i * aos_stride;
+                        if eb + 20 + code_bytes_per_vec > sp {
+                            break;
+                        }
+                        if (page[eb + 6] & 1) != 0 {
+                            continue;
+                        }
+                        let bi_hi = prism_u16_le(&page, eb) as u32;
+                        let bi_lo = prism_u16_le(&page, eb + 2) as u32;
+                        let posid = prism_u16_le(&page, eb + 4);
+                        let heap_blkno = (bi_hi << 16) | bi_lo;
+                        let f_add = prism_f32_le(&page, eb + 8);
+                        let f_rescale = prism_f32_le(&page, eb + 12);
+                        let f_error = prism_f32_le(&page, eb + 16);
+                        let code_1bit = if want_codes {
+                            page[eb + 20..eb + 20 + code_bytes_per_vec].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        aos_members.push(PrismPostingMember {
+                            heap_blkno,
+                            heap_offset: posid,
+                            f_add,
+                            _f_rescale: f_rescale,
+                            f_error,
+                            code_1bit,
+                        });
+                        live_seen += 1;
+                    }
+                }
+            }
+        }
+
+        if live_seen >= max_members
+            && (!want_codes || fs_code_stream.len() >= fs_meta_blocks.len() * batch_code_bytes)
+        {
+            break;
+        }
+        blk = next_blk;
+    }
+
+    for (b_idx, (mb, lanes)) in fs_meta_blocks.into_iter().enumerate() {
+        if members.len() >= max_members {
+            break;
+        }
+        let unpacked = if want_codes
+            && batch_code_bytes > 0
+            && (b_idx + 1) * batch_code_bytes <= fs_code_stream.len()
+        {
+            Some(prism_unpack_fastscan_batch32(
+                &fs_code_stream[b_idx * batch_code_bytes..(b_idx + 1) * batch_code_bytes],
+                lanes,
+                meta.dim,
+            ))
+        } else {
+            None
+        };
+        let dead_mask = prism_u32_le(&mb, 576);
+        for l in 0..lanes {
+            if members.len() >= max_members {
+                break;
+            }
+            if ((dead_mask >> l) & 1) != 0 {
+                continue;
+            }
+            let bi_hi = prism_u16_le(&mb, l * 6) as u32;
+            let bi_lo = prism_u16_le(&mb, l * 6 + 2) as u32;
+            let posid = prism_u16_le(&mb, l * 6 + 4);
+            let heap_blkno = (bi_hi << 16) | bi_lo;
+            let f_add = prism_f32_le(&mb, 192 + l * 4);
+            let f_rescale = prism_f32_le(&mb, 320 + l * 4);
+            let f_error = prism_f32_le(&mb, 448 + l * 4);
+            let code_1bit = unpacked
+                .as_ref()
+                .map(|v| v[l].clone())
+                .unwrap_or_default();
+            members.push(PrismPostingMember {
+                heap_blkno,
+                heap_offset: posid,
+                f_add,
+                _f_rescale: f_rescale,
+                f_error,
+                code_1bit,
+            });
+        }
+    }
+
+    for am in aos_members {
+        if members.len() >= max_members {
+            break;
+        }
+        members.push(am);
+    }
+
+    (cluster_id, members)
+}
+
+/// Cyclic Jacobi symmetric eigensolver for small landmark Gram matrices ($K \times K$, e.g. $96 \times 96$).
+/// Returns `(eigenvalues_desc, eigenvectors_cols_desc)`.
+fn prism_jacobi_top3_eigen(gram: &[f64], n: usize) -> ([f64; 3], Vec<[f64; 3]>) {
+    if n == 0 {
+        return ([0.0; 3], Vec::new());
+    }
+    if n == 1 {
+        return ([gram[0].max(0.0), 0.0, 0.0], vec![[1.0, 0.0, 0.0]]);
+    }
+    let mut a = gram.to_vec();
+    let mut v = vec![0.0f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+
+    for _sweep in 0..36 {
+        let mut max_off = 0.0f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                if apq.abs() > max_off {
+                    max_off = apq.abs();
+                }
+            }
+        }
+        if max_off < 1e-11 {
+            break;
+        }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                if apq.abs() < 1e-13 {
+                    continue;
+                }
+                let app = a[p * n + p];
+                let aqq = a[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                a[p * n + p] = app - t * apq;
+                a[q * n + q] = aqq + t * apq;
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp = a[r * n + p];
+                        let arq = a[r * n + q];
+                        a[r * n + p] = c * arp - s * arq;
+                        a[p * n + r] = a[r * n + p];
+                        a[r * n + q] = s * arp + c * arq;
+                        a[q * n + r] = a[r * n + q];
+                    }
+                    let vrp = v[r * n + p];
+                    let vrq = v[r * n + q];
+                    v[r * n + p] = c * vrp - s * vrq;
+                    v[r * n + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| {
+        a[j * n + j]
+            .partial_cmp(&a[i * n + i])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut evals = [0.0f64; 3];
+    let mut evecs = vec![[0.0f64; 3]; n];
+    for k in 0..3.min(n) {
+        let col = order[k];
+        evals[k] = a[col * n + col].max(0.0);
+        // Deterministic sign convention: make largest-magnitude entry positive
+        let mut best_idx = 0usize;
+        let mut best_abs = -1.0f64;
+        for r in 0..n {
+            let val = v[r * n + col].abs();
+            if val > best_abs {
+                best_abs = val;
+                best_idx = r;
+            }
+        }
+        let sign = if v[best_idx * n + col] < 0.0 { -1.0 } else { 1.0 };
+        for r in 0..n {
+            evecs[r][k] = v[r * n + col] * sign;
+        }
+    }
+    (evals, evecs)
+}
+
+/// Computes centered/whitened unit vector $\tilde{c}$ and builds a 3D Landmark Spectral MDS frame
+/// (`u_x, u_y, u_z` in $\mathbb{R}^{\text{dim}}$) from up to 96 L0 landmarks (or evenly spaced leaf landmarks).
+fn prism_build_spectral_3d_axes(
+    centered_leaves: &[Vec<f32>],
+    leaf_parents: &[i32],
+    n_l0: usize,
+    dim: usize,
+) -> (Vec<Vec<f32>>, [Vec<f32>; 3]) {
+    let mut landmarks: Vec<Vec<f32>> = Vec::new();
+    let mut l0_centroids: Vec<Vec<f32>> = Vec::new();
+
+    if n_l0 >= 3 {
+        let mut sums = vec![vec![0.0f32; dim]; n_l0];
+        let mut counts = vec![0usize; n_l0];
+        for (idx, cvec) in centered_leaves.iter().enumerate() {
+            let p = (leaf_parents[idx].max(0) as usize).min(n_l0 - 1);
+            counts[p] += 1;
+            for d in 0..dim {
+                sums[p][d] += cvec[d];
+            }
+        }
+        for p in 0..n_l0 {
+            if counts[p] > 0 {
+                let mut norm_sq = 0.0f32;
+                for d in 0..dim {
+                    norm_sq += sums[p][d] * sums[p][d];
+                }
+                let inv = if norm_sq > 1e-12 { 1.0 / norm_sq.sqrt() } else { 0.0 };
+                for d in 0..dim {
+                    sums[p][d] *= inv;
+                }
+            }
+            l0_centroids.push(sums[p].clone());
+            if counts[p] > 0 {
+                landmarks.push(sums[p].clone());
+            }
+        }
+    } else if !centered_leaves.is_empty() {
+        let mut mean_l0 = vec![0.0f32; dim];
+        for c in centered_leaves {
+            for d in 0..dim {
+                mean_l0[d] += c[d];
+            }
+        }
+        let mut nsq = 0.0f32;
+        for d in 0..dim {
+            nsq += mean_l0[d] * mean_l0[d];
+        }
+        let inv = if nsq > 1e-12 { 1.0 / nsq.sqrt() } else { 0.0 };
+        for d in 0..dim {
+            mean_l0[d] *= inv;
+        }
+        l0_centroids.push(mean_l0);
+
+        let max_lm = centered_leaves.len().min(64);
+        let step = (centered_leaves.len() / max_lm.max(1)).max(1);
+        for idx in (0..centered_leaves.len()).step_by(step).take(64) {
+            landmarks.push(centered_leaves[idx].clone());
+        }
+    }
+
+    let m = landmarks.len();
+    let mut axes = [vec![0.0f32; dim], vec![0.0f32; dim], vec![0.0f32; dim]];
+    if m == 0 || dim == 0 {
+        return (l0_centroids, axes);
+    }
+
+    // Center landmarks around landmark mean and form $M \times M$ covariance Gram matrix $G = X_c X_c^T$
+    let mut lm_mean = vec![0.0f64; dim];
+    for lm in &landmarks {
+        for d in 0..dim {
+            lm_mean[d] += lm[d] as f64;
+        }
+    }
+    for d in 0..dim {
+        lm_mean[d] /= m as f64;
+    }
+
+    let mut gram = vec![0.0f64; m * m];
+    for i in 0..m {
+        for j in i..m {
+            let mut dot = 0.0f64;
+            for d in 0..dim {
+                dot += ((landmarks[i][d] as f64) - lm_mean[d])
+                    * ((landmarks[j][d] as f64) - lm_mean[d]);
+            }
+            gram[i * m + j] = dot;
+            gram[j * m + i] = dot;
+        }
+    }
+
+    let (evals, evecs) = prism_jacobi_top3_eigen(&gram, m);
+
+    for k in 0..3 {
+        let mut u = vec![0.0f64; dim];
+        if evals[k] > 1e-12 {
+            let scale = 1.0 / evals[k].sqrt();
+            for r in 0..m {
+                let w = evecs[r][k] * scale;
+                for d in 0..dim {
+                    u[d] += w * ((landmarks[r][d] as f64) - lm_mean[d]);
+                }
+            }
+        } else if k < dim {
+            u[k] = 1.0;
+        }
+        // Modified Gram-Schmidt orthonormalization against earlier axes
+        for prev in 0..k {
+            let mut proj = 0.0f64;
+            for d in 0..dim {
+                proj += u[d] * (axes[prev][d] as f64);
+            }
+            for d in 0..dim {
+                u[d] -= proj * (axes[prev][d] as f64);
+            }
+        }
+        let mut nsq = 0.0f64;
+        for d in 0..dim {
+            nsq += u[d] * u[d];
+        }
+        if nsq <= 1e-14 && k < dim {
+            u[k] = 1.0;
+            for prev in 0..k {
+                let proj = u[k] * (axes[prev][k] as f64);
+                for d in 0..dim {
+                    u[d] -= proj * (axes[prev][d] as f64);
+                }
+            }
+            nsq = u.iter().map(|x| x * x).sum();
+        }
+        let inv = if nsq > 1e-14 { 1.0 / nsq.sqrt() } else { 0.0 };
+        for d in 0..dim {
+            axes[k][d] = (u[d] * inv) as f32;
+        }
+    }
+
+    (l0_centroids, axes)
+}
+
+#[inline]
+fn prism_popcnt_signed_corr(code_a: &[u8], mask_b: &[u8], dim: usize) -> f64 {
+    if dim == 0 || code_a.is_empty() || code_a.len() != mask_b.len() {
+        return 0.0;
+    }
+    let nbytes = code_a.len();
+    let full_bytes = dim >> 3;
+    let rem_bits = dim & 7;
+    let mut xor_ones = 0u32;
+
+    let chunks8 = full_bytes >> 3;
+    for c in 0..chunks8 {
+        let base = c * 8;
+        let wa = prism_u64_le(code_a, base);
+        let wb = prism_u64_le(mask_b, base);
+        xor_ones += (wa ^ wb).count_ones();
+    }
+    for i in (chunks8 * 8)..full_bytes {
+        xor_ones += (code_a[i] ^ mask_b[i]).count_ones();
+    }
+    if rem_bits > 0 && full_bytes < nbytes {
+        let m = (1u8 << rem_bits) - 1;
+        xor_ones += ((code_a[full_bytes] ^ mask_b[full_bytes]) & m).count_ones();
+    }
+    ((dim as f64) - 2.0 * (xor_ones as f64)) / (dim as f64).sqrt()
+}
+
+/// 28A. Reads Block 0 (Metapage) of a `pg_vectorsearch` PRISM index directly via PostgreSQL
+/// shared buffers (`ReadBuffer`), exposing the index geometry, `rabitq_seed`, and the exact
+/// `float32[dim]` global proteome mean vector $\mu_{\text{global}}$.
+#[pg_extern(stable, parallel_safe)]
+pub fn bio_prism_metapage_info(
+    index_oid: pg_sys::Oid,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(magic_hex, String),
+        name!(dim, i32),
+        name!(nlevels, i16),
+        name!(metric_code, i16),
+        name!(root_blkno, i32),
+        name!(first_posting_blkno, i32),
+        name!(nlist, i32),
+        name!(centroid_pages, i32),
+        name!(total_blocks, i32),
+        name!(fan_out, i16),
+        name!(rabitq_seed, i64),
+        name!(global_mean_norm, f64),
+        name!(global_mean_vec, Vec<f32>),
+    ),
+> {
+    let (rel, meta) = match unsafe { prism_open_and_decode_meta(index_oid) } {
+        Ok(v) => v,
+        Err(msg) => pgrx::error!("{}", msg),
+    };
+    unsafe {
+        pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    }
+    let norm = meta
+        .global_mean
+        .iter()
+        .map(|&x| (x as f64) * (x as f64))
+        .sum::<f64>()
+        .sqrt();
+
+    pgrx::iter::TableIterator::once((
+        format!("0x{:08x}", PRISM_META_MAGIC),
+        meta.dim as i32,
+        meta.nlevels as i16,
+        meta.metric_code as i16,
+        meta.root_blkno as i32,
+        meta.first_posting_blkno as i32,
+        meta.nlist as i32,
+        meta.centroid_pages as i32,
+        meta.total_blocks as i32,
+        meta.fan_out as i16,
+        meta.rabitq_seed as i64,
+        norm,
+        meta.global_mean,
+    ))
+}
+
+/// 28B. Directly decodes both Level-0 super-centroids and Level-1 exact `float32[dim]` leaf centroids
+/// from PRISM 8KB shared-buffer pages (`blocks 1..first_posting + nlist`).
+#[pg_extern(stable, parallel_safe)]
+pub fn bio_prism_extract_centroids(
+    index_oid: pg_sys::Oid,
+    include_vectors: default!(bool, false),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(level, i16),
+        name!(cluster_id, i32),
+        name!(parent_l0, i32),
+        name!(head_blkno, i32),
+        name!(centroid_norm, f32),
+        name!(divergence_from_global_cos, f32),
+        name!(routing_f_error, f32),
+        name!(centroid_vec, Option<Vec<f32>>),
+    ),
+> {
+    let (rel, meta) = match unsafe { prism_open_and_decode_meta(index_oid) } {
+        Ok(v) => v,
+        Err(msg) => pgrx::error!("{}", msg),
+    };
+
+    let (n_l0, leaves) = unsafe { prism_collect_leaf_routes(rel, &meta, false) };
+    let gm_norm = pgbio_simd_dot_f32(&meta.global_mean, &meta.global_mean)
+        .sqrt()
+        .max(1e-12);
+
+    let mut l0_sums = vec![vec![0.0f32; meta.dim]; n_l0.max(1)];
+    let mut l0_counts = vec![0usize; n_l0.max(1)];
+    let mut leaf_rows = Vec::with_capacity(leaves.len());
+
+    for route in &leaves {
+        if let Some((cid, _next_blk, _is_fs, cvec, _mrad, _merr)) =
+            unsafe { prism_read_exact_leaf_centroid(rel, route.head_blkno, &meta) }
+        {
+            let p = (route.parent_l0.max(0) as usize).min(l0_sums.len() - 1);
+            l0_counts[p] += 1;
+            for d in 0..meta.dim {
+                l0_sums[p][d] += cvec[d];
+            }
+            let c_norm = pgbio_simd_dot_f32(&cvec, &cvec).sqrt();
+            let dot_gm = pgbio_simd_dot_f32(&cvec, &meta.global_mean);
+            let div_cos = if c_norm > 1e-12 {
+                (1.0 - (dot_gm / (c_norm * gm_norm))).max(0.0)
+            } else {
+                0.0
+            };
+            leaf_rows.push((
+                1i16,
+                cid,
+                route.parent_l0,
+                route.head_blkno as i32,
+                c_norm,
+                div_cos,
+                route.routing_f_error,
+                if include_vectors { Some(cvec) } else { None },
+            ));
+        }
+    }
+
+    unsafe {
+        pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    }
+
+    let mut out_rows = Vec::with_capacity(n_l0 + leaf_rows.len());
+    for p in 0..n_l0 {
+        if l0_counts[p] == 0 {
+            continue;
+        }
+        let mut cvec = std::mem::take(&mut l0_sums[p]);
+        let c_norm = pgbio_simd_dot_f32(&cvec, &cvec).sqrt();
+        if c_norm > 1e-12 {
+            for v in &mut cvec {
+                *v /= c_norm;
+            }
+        }
+        let dot_gm = pgbio_simd_dot_f32(&cvec, &meta.global_mean);
+        let div_cos = (1.0 - (dot_gm / gm_norm)).max(0.0);
+        out_rows.push((
+            0i16,
+            p as i32,
+            p as i32,
+            -1i32,
+            1.0f32,
+            div_cos,
+            0.0f32,
+            if include_vectors { Some(cvec) } else { None },
+        ));
+    }
+    out_rows.extend(leaf_rows);
+
+    pgrx::iter::TableIterator::new(out_rows.into_iter())
+}
+
+/// 28C. Projects all Level-0 and Level-1 PRISM index centroids directly from raw 8KB index pages into
+/// isotropic 3D manifold space (`BioVec3` in `[-100, +100]`) via global-mean anisotropy centering
+/// (or optional `PGBW` ZCA whitening) + exact Landmark Spectral MDS.
+#[pg_extern(stable, parallel_safe)]
+pub fn bio_prism_manifold_3d(
+    index_oid: pg_sys::Oid,
+    whiten_stats: default!(Option<Vec<u8>>, "NULL"),
+    max_leaf_clusters: default!(i32, 9216),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(level, i16),
+        name!(cluster_id, i32),
+        name!(parent_l0, i32),
+        name!(pos, BioVec3),
+        name!(pos_x, f64),
+        name!(pos_y, f64),
+        name!(pos_z, f64),
+        name!(divergence_cos, f64),
+        name!(mean_member_radius, f64),
+        name!(mean_rabitq_error, f64),
+        name!(head_blkno, i32),
+        name!(next_blkno, i32),
+        name!(is_fastscan, bool),
+    ),
+> {
+    let (rel, meta) = match unsafe { prism_open_and_decode_meta(index_oid) } {
+        Ok(v) => v,
+        Err(msg) => pgrx::error!("{}", msg),
+    };
+
+    let (n_l0, mut leaves) = unsafe { prism_collect_leaf_routes(rel, &meta, false) };
+    if max_leaf_clusters > 0 && (max_leaf_clusters as usize) < leaves.len() {
+        leaves.truncate(max_leaf_clusters as usize);
+    }
+
+    let gm_norm = pgbio_simd_dot_f32(&meta.global_mean, &meta.global_mean)
+        .sqrt()
+        .max(1e-12);
+
+    let mut centered_leaves: Vec<Vec<f32>> = Vec::with_capacity(leaves.len());
+    let mut leaf_parents: Vec<i32> = Vec::with_capacity(leaves.len());
+    let mut leaf_meta: Vec<(i32, i32, f64, f64, f64, i32, i32, bool)> =
+        Vec::with_capacity(leaves.len());
+
+    for route in &leaves {
+        if let Some((cid, next_blk, is_fs, raw_c, mrad, merr)) =
+            unsafe { prism_read_exact_leaf_centroid(rel, route.head_blkno, &meta) }
+        {
+            let c_norm = pgbio_simd_dot_f32(&raw_c, &raw_c).sqrt().max(1e-12);
+            let dot_gm = pgbio_simd_dot_f32(&raw_c, &meta.global_mean);
+            let div_cos = (1.0 - (dot_gm / (c_norm * gm_norm))).max(0.0) as f64;
+
+            let cond_vec = match whiten_stats.as_deref() {
+                Some(wb) if !wb.is_empty() => bio_whiten_embedding_uncached(raw_c, wb),
+                _ => {
+                    let mut v = vec![0.0f32; meta.dim];
+                    for d in 0..meta.dim {
+                        v[d] = raw_c[d] - meta.global_mean[d];
+                    }
+                    let vn = pgbio_simd_dot_f32(&v, &v).sqrt();
+                    if vn > 1e-12 {
+                        for x in &mut v {
+                            *x /= vn;
+                        }
+                    }
+                    v
+                }
+            };
+            centered_leaves.push(cond_vec);
+            leaf_parents.push(route.parent_l0);
+            leaf_meta.push((
+                cid,
+                route.parent_l0,
+                div_cos,
+                mrad as f64,
+                merr as f64,
+                route.head_blkno as i32,
+                if next_blk == PRISM_INVALID_BLKNO {
+                    -1
+                } else {
+                    next_blk as i32
+                },
+                is_fs,
+            ));
+        }
+    }
+
+    unsafe {
+        pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    }
+
+    let (l0_centered, axes) =
+        prism_build_spectral_3d_axes(&centered_leaves, &leaf_parents, n_l0, meta.dim);
+
+    // Project all L0 & L1 centroids onto `(axes[0], axes[1], axes[2])` and normalize max radius to `85.0`
+    let mut raw_pts_l1: Vec<[f64; 3]> = Vec::with_capacity(centered_leaves.len());
+    let mut max_abs = 1e-9f64;
+    for cvec in &centered_leaves {
+        let px = pgbio_simd_dot_f32(cvec, &axes[0]) as f64;
+        let py = pgbio_simd_dot_f32(cvec, &axes[1]) as f64;
+        let pz = pgbio_simd_dot_f32(cvec, &axes[2]) as f64;
+        let r = (px * px + py * py + pz * pz).sqrt();
+        if r > max_abs {
+            max_abs = r;
+        }
+        raw_pts_l1.push([px, py, pz]);
+    }
+    let scale = 85.0 / max_abs;
+
+    let mut l0_div_sum = vec![0.0f64; l0_centered.len()];
+    let mut l0_rad_sum = vec![0.0f64; l0_centered.len()];
+    let mut l0_err_sum = vec![0.0f64; l0_centered.len()];
+    let mut l0_cnt = vec![0usize; l0_centered.len()];
+    for (idx, &(_cid, p_l0, div_c, mrad, merr, _, _, _)) in leaf_meta.iter().enumerate() {
+        if !l0_centered.is_empty() {
+            let p = (p_l0.max(0) as usize).min(l0_centered.len() - 1);
+            l0_div_sum[p] += div_c;
+            l0_rad_sum[p] += mrad;
+            l0_err_sum[p] += merr;
+            l0_cnt[p] += 1;
+            let _ = idx;
+        }
+    }
+
+    let mut rows = Vec::with_capacity(l0_centered.len() + leaf_meta.len());
+    for (p, l0v) in l0_centered.iter().enumerate() {
+        if l0_cnt[p] == 0 {
+            continue;
+        }
+        let x = (pgbio_simd_dot_f32(l0v, &axes[0]) as f64) * scale;
+        let y = (pgbio_simd_dot_f32(l0v, &axes[1]) as f64) * scale;
+        let z = (pgbio_simd_dot_f32(l0v, &axes[2]) as f64) * scale;
+        let c = l0_cnt[p] as f64;
+        rows.push((
+            0i16,
+            p as i32,
+            p as i32,
+            BioVec3 { x, y, z },
+            x,
+            y,
+            z,
+            l0_div_sum[p] / c,
+            l0_rad_sum[p] / c,
+            l0_err_sum[p] / c,
+            -1i32,
+            -1i32,
+            true,
+        ));
+    }
+
+    for (idx, (cid, p_l0, div_c, mrad, merr, hblk, nblk, is_fs)) in leaf_meta.into_iter().enumerate()
+    {
+        let [px, py, pz] = raw_pts_l1[idx];
+        let x = px * scale;
+        let y = py * scale;
+        let z = pz * scale;
+        rows.push((
+            1i16,
+            cid,
+            p_l0,
+            BioVec3 { x, y, z },
+            x,
+            y,
+            z,
+            div_c,
+            mrad,
+            merr,
+            hblk,
+            nblk,
+            is_fs,
+        ));
+    }
+
+    pgrx::iter::TableIterator::new(rows.into_iter())
+}
+
+/// 28D. Reconstructs the Voronoi Saddle-Point / Evolutionary Bridge Graph directly from PRISM
+/// posting-page `TID` multiplicities (`soar_lambda` + `boundary_epsilon` spill-orthogonal assignments),
+/// without reading the heap table.
+#[pg_extern(stable, parallel_safe)]
+pub fn bio_prism_soar_bridge_graph(
+    index_oid: pg_sys::Oid,
+    max_clusters_scan: default!(i32, 512),
+    min_shared_tids: default!(i32, 2),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(cluster_a, i32),
+        name!(cluster_b, i32),
+        name!(parent_l0_a, i32),
+        name!(parent_l0_b, i32),
+        name!(cross_l0, bool),
+        name!(shared_proteins, i32),
+        name!(sample_ctid, String),
+    ),
+> {
+    use std::collections::HashMap;
+
+    let (rel, meta) = match unsafe { prism_open_and_decode_meta(index_oid) } {
+        Ok(v) => v,
+        Err(msg) => pgrx::error!("{}", msg),
+    };
+
+    let (_n_l0, leaves) = unsafe { prism_collect_leaf_routes(rel, &meta, false) };
+    let total_leaves = leaves.len();
+    let scan_target = if max_clusters_scan <= 0 {
+        total_leaves
+    } else {
+        (max_clusters_scan as usize).min(total_leaves)
+    };
+    // Stride evenly across all L0 clades when `scan_target < total_leaves`, or contiguous within L0 pairs
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(scan_target);
+    if scan_target >= total_leaves {
+        selected_indices.extend(0..total_leaves);
+    } else {
+        // Sample whole L0 subtrees + top clusters per L0 so both intra-L0 and cross-L0 bridges appear
+        let per_l0 = (scan_target / 96usize.max(1)).max(4);
+        let mut by_l0: HashMap<i32, usize> = HashMap::new();
+        for (i, r) in leaves.iter().enumerate() {
+            if selected_indices.len() >= scan_target {
+                break;
+            }
+            let e = by_l0.entry(r.parent_l0).or_insert(0);
+            if *e < per_l0 {
+                *e += 1;
+                selected_indices.push(i);
+            }
+        }
+    }
+
+    let mut cid_to_l0: HashMap<i32, i32> = HashMap::with_capacity(selected_indices.len());
+    // Map packed 48-bit TID `(blkno << 16) | offset` -> small list of `cluster_id`s
+    let mut tid_clusters: HashMap<u64, Vec<i32>> = HashMap::new();
+
+    for idx in selected_indices {
+        let route = &leaves[idx];
+        let (cid, members) =
+            unsafe { prism_walk_cluster_members(rel, route.head_blkno, &meta, false, 4096) };
+        if cid >= 0 {
+            cid_to_l0.insert(cid, route.parent_l0);
+            for m in members {
+                let packed_tid = ((m.heap_blkno as u64) << 16) | (m.heap_offset as u64);
+                let list = tid_clusters.entry(packed_tid).or_default();
+                if !list.contains(&cid) && list.len() < 6 {
+                    list.push(cid);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    }
+
+    let mut pair_counts: HashMap<(i32, i32), (i32, u64)> = HashMap::new();
+    for (packed_tid, mut clist) in tid_clusters {
+        if clist.len() < 2 {
+            continue;
+        }
+        clist.sort_unstable();
+        for i in 0..clist.len() {
+            for j in (i + 1)..clist.len() {
+                let key = (clist[i], clist[j]);
+                let entry = pair_counts.entry(key).or_insert((0, packed_tid));
+                entry.0 += 1;
+            }
+        }
+    }
+
+    let min_sh = min_shared_tids.max(1);
+    let mut edges: Vec<_> = pair_counts
+        .into_iter()
+        .filter(|&(_, (cnt, _))| cnt >= min_sh)
+        .map(|((ca, cb), (cnt, sample_tid))| {
+            let l0_a = *cid_to_l0.get(&ca).unwrap_or(&0);
+            let l0_b = *cid_to_l0.get(&cb).unwrap_or(&0);
+            let blk = (sample_tid >> 16) as u32;
+            let off = (sample_tid & 0xFFFF) as u16;
+            (
+                ca,
+                cb,
+                l0_a,
+                l0_b,
+                l0_a != l0_b,
+                cnt,
+                format!("({},{})", blk, off),
+            )
+        })
+        .collect();
+
+    edges.sort_by(|a, b| b.5.cmp(&a.5).then_with(|| a.0.cmp(&b.0)));
+    edges.truncate(2000);
+
+    pgrx::iter::TableIterator::new(edges.into_iter())
+}
+
+/// 28E. Zero-Heap-Read 3D Member Projection (`POPCNT` Tangent Offsets + SOAR Filaments):
+/// Decodes 1-bit RaBitQ residual codes directly from PRISM posting pages for `target_clusters`,
+/// calibrates the index-wide `Q`-rotated 1-bit 3D tangent masks `(M_x, M_y, M_z)` from the on-disk
+/// centroid tree, and places individual proteins into 3D manifold space with zero `proteins` heap reads.
+#[pg_extern(stable, parallel_safe)]
+pub fn bio_prism_project_cluster_members_3d(
+    index_oid: pg_sys::Oid,
+    target_clusters: Vec<i32>,
+    max_members_per_cluster: default!(i32, 120),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(cluster_id, i32),
+        name!(parent_l0, i32),
+        name!(ctid_text, String),
+        name!(heap_blkno, i32),
+        name!(heap_offset, i16),
+        name!(pos, BioVec3),
+        name!(pos_x, f64),
+        name!(pos_y, f64),
+        name!(pos_z, f64),
+        name!(radial_dist, f64),
+        name!(rabitq_error, f64),
+        name!(is_soar_bridge, bool),
+        name!(soar_partner_cluster, i32),
+        name!(mut_dipole_popcnt, i32),
+    ),
+> {
+    use std::collections::{HashMap, HashSet};
+
+    if target_clusters.is_empty() {
+        return pgrx::iter::TableIterator::new(std::iter::empty());
+    }
+    let target_set: HashSet<i32> = target_clusters.iter().copied().collect();
+    let max_m = max_members_per_cluster.max(1) as usize;
+
+    let (rel, meta) = match unsafe { prism_open_and_decode_meta(index_oid) } {
+        Ok(v) => v,
+        Err(msg) => pgrx::error!("{}", msg),
+    };
+
+    // Collect leaf routes WITH 1-bit centroid fastscan codes so we can align `Q`-rotated 3D masks!
+    let (n_l0, leaves) = unsafe { prism_collect_leaf_routes(rel, &meta, true) };
+
+    // Build global 3D manifold frame from a lightweight stride of leaf centroids (<= 576 reads = <3ms!)
+    // plus all requested `target_clusters` so every target cluster has its exact 3D anchor!
+    let step = (leaves.len() / 384usize.max(1)).max(1);
+    let mut anchor_routes: Vec<&PrismLeafRoute> = Vec::new();
+    for (idx, r) in leaves.iter().enumerate() {
+        if idx % step == 0 || target_set.contains(&r.cluster_id) {
+            anchor_routes.push(r);
+        }
+    }
+
+    let mut anchor_vecs: Vec<Vec<f32>> = Vec::with_capacity(anchor_routes.len());
+    let mut anchor_parents: Vec<i32> = Vec::with_capacity(anchor_routes.len());
+    let mut anchor_cids: Vec<i32> = Vec::with_capacity(anchor_routes.len());
+    let mut anchor_codes: Vec<Option<Vec<u8>>> = Vec::with_capacity(anchor_routes.len());
+    let mut target_routes_resolved: Vec<(i32, i32, u32)> = Vec::new();
+
+    // Also inspect direct `cluster_id` match in case `route.cluster_id` differs from head `cluster_id`
+    for r in &anchor_routes {
+        if let Some((cid, _nblk, _isfs, raw_c, _mrad, _merr)) =
+            unsafe { prism_read_exact_leaf_centroid(rel, r.head_blkno, &meta) }
+        {
+            let mut v = vec![0.0f32; meta.dim];
+            for d in 0..meta.dim {
+                v[d] = raw_c[d] - meta.global_mean[d];
+            }
+            let vn = pgbio_simd_dot_f32(&v, &v).sqrt();
+            if vn > 1e-12 {
+                for x in &mut v {
+                    *x /= vn;
+                }
+            }
+            anchor_vecs.push(v);
+            anchor_parents.push(r.parent_l0);
+            anchor_cids.push(cid);
+            anchor_codes.push(r.centroid_1bit_code.clone());
+            if target_set.contains(&cid) {
+                target_routes_resolved.push((cid, r.parent_l0, r.head_blkno));
+            }
+        }
+    }
+
+    // If any target cluster wasn't in `anchor_routes` because its `cid` != `route.cluster_id`, check remaining
+    if target_routes_resolved.len() < target_set.len() {
+        let found: HashSet<i32> = target_routes_resolved.iter().map(|x| x.0).collect();
+        for r in &leaves {
+            if target_routes_resolved.len() >= target_set.len() {
+                break;
+            }
+            if let Some((cid, _nblk, _isfs, raw_c, _mrad, _merr)) =
+                unsafe { prism_read_exact_leaf_centroid(rel, r.head_blkno, &meta) }
+            {
+                if target_set.contains(&cid) && !found.contains(&cid) {
+                    let mut v = vec![0.0f32; meta.dim];
+                    for d in 0..meta.dim {
+                        v[d] = raw_c[d] - meta.global_mean[d];
+                    }
+                    let vn = pgbio_simd_dot_f32(&v, &v).sqrt();
+                    if vn > 1e-12 {
+                        for x in &mut v {
+                            *x /= vn;
+                        }
+                    }
+                    anchor_vecs.push(v);
+                    anchor_parents.push(r.parent_l0);
+                    anchor_cids.push(cid);
+                    anchor_codes.push(r.centroid_1bit_code.clone());
+                    target_routes_resolved.push((cid, r.parent_l0, r.head_blkno));
+                }
+            }
+        }
+    }
+
+    let (_l0_c, axes) =
+        prism_build_spectral_3d_axes(&anchor_vecs, &anchor_parents, n_l0, meta.dim);
+
+    let mut max_abs = 1e-9f64;
+    let mut anchor_xyz: Vec<[f64; 3]> = Vec::with_capacity(anchor_vecs.len());
+    for cvec in &anchor_vecs {
+        let px = pgbio_simd_dot_f32(cvec, &axes[0]) as f64;
+        let py = pgbio_simd_dot_f32(cvec, &axes[1]) as f64;
+        let pz = pgbio_simd_dot_f32(cvec, &axes[2]) as f64;
+        let r = (px * px + py * py + pz * pz).sqrt();
+        if r > max_abs {
+            max_abs = r;
+        }
+        anchor_xyz.push([px, py, pz]);
+    }
+    let scale = 85.0 / max_abs;
+    let mut cluster_center_3d: HashMap<i32, [f64; 3]> = HashMap::new();
+    for (i, &cid) in anchor_cids.iter().enumerate() {
+        cluster_center_3d.insert(
+            cid,
+            [
+                anchor_xyz[i][0] * scale,
+                anchor_xyz[i][1] * scale,
+                anchor_xyz[i][2] * scale,
+            ],
+        );
+    }
+
+    // Calibrate `Q`-rotated 1-bit 3D tangent sign masks `(mask_x, mask_y, mask_z)` from centroid 1-bit codes
+    let code_bytes = (meta.dim + 7) >> 3;
+    let mut mask_xyz = [vec![0u8; code_bytes], vec![0u8; code_bytes], vec![0u8; code_bytes]];
+    let mut has_global_q_masks = false;
+
+    let coded_count = anchor_codes.iter().filter(|x| x.is_some()).count();
+    if coded_count >= 4 && code_bytes > 0 {
+        let mut acc = [vec![0.0f64; meta.dim], vec![0.0f64; meta.dim], vec![0.0f64; meta.dim]];
+        for (i, opt_code) in anchor_codes.iter().enumerate() {
+            if let Some(cb) = opt_code {
+                if cb.len() == code_bytes {
+                    let wx = anchor_xyz[i][0];
+                    let wy = anchor_xyz[i][1];
+                    let wz = anchor_xyz[i][2];
+                    for d in 0..meta.dim {
+                        let sgn = if ((cb[d >> 3] >> (d & 7)) & 1) != 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        acc[0][d] += wx * sgn;
+                        acc[1][d] += wy * sgn;
+                        acc[2][d] += wz * sgn;
+                    }
+                }
+            }
+        }
+        for k in 0..3 {
+            for d in 0..meta.dim {
+                if acc[k][d] >= 0.0 {
+                    mask_xyz[k][d >> 3] |= 1u8 << (d & 7);
+                }
+            }
+        }
+        has_global_q_masks = true;
+    }
+
+    // Walk posting lists for all requested `target_clusters` (zero heap reads!)
+    let mut raw_cluster_members: Vec<(i32, i32, Vec<PrismPostingMember>)> = Vec::new();
+    let mut tid_seen_clusters: HashMap<u64, Vec<i32>> = HashMap::new();
+
+    for &(cid, p_l0, hblk) in &target_routes_resolved {
+        let (_rcid, members) = unsafe { prism_walk_cluster_members(rel, hblk, &meta, true, max_m) };
+        for m in &members {
+            let ptid = ((m.heap_blkno as u64) << 16) | (m.heap_offset as u64);
+            let list = tid_seen_clusters.entry(ptid).or_default();
+            if !list.contains(&cid) {
+                list.push(cid);
+            }
+        }
+        raw_cluster_members.push((cid, p_l0, members));
+    }
+
+    unsafe {
+        pg_sys::index_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    }
+
+    let mut out = Vec::new();
+    let tangent_gain = 14.0f64;
+
+    for (cid, p_l0, members) in raw_cluster_members {
+        let base_xyz = *cluster_center_3d.get(&cid).unwrap_or(&[0.0, 0.0, 0.0]);
+        if members.is_empty() {
+            continue;
+        }
+        // Fallback local 3-pivot masks if small test index had non-fastscan centroids
+        let local_masks = if has_global_q_masks {
+            mask_xyz.clone()
+        } else {
+            let p0 = members[0].code_1bit.clone();
+            let p1 = members[members.len() / 2].code_1bit.clone();
+            let p2 = members[members.len() - 1].code_1bit.clone();
+            [p0, p1, p2]
+        };
+        let ref_dipole_code = members[0].code_1bit.clone();
+
+        for m in members {
+            let ptid = ((m.heap_blkno as u64) << 16) | (m.heap_offset as u64);
+            let shared = tid_seen_clusters.get(&ptid);
+            let mut partner_cid = -1i32;
+            if let Some(clist) = shared {
+                for &other in clist {
+                    if other != cid {
+                        partner_cid = other;
+                        break;
+                    }
+                }
+            }
+            let is_bridge = partner_cid >= 0;
+            let rad = (m.f_add.max(0.0) as f64).sqrt();
+
+            let dx = prism_popcnt_signed_corr(&m.code_1bit, &local_masks[0], meta.dim)
+                * rad
+                * tangent_gain;
+            let dy = prism_popcnt_signed_corr(&m.code_1bit, &local_masks[1], meta.dim)
+                * rad
+                * tangent_gain;
+            let dz = prism_popcnt_signed_corr(&m.code_1bit, &local_masks[2], meta.dim)
+                * rad
+                * tangent_gain;
+
+            let (mut x, mut y, mut z) = (base_xyz[0] + dx, base_xyz[1] + dy, base_xyz[2] + dz);
+            if is_bridge {
+                if let Some(&p_xyz) = cluster_center_3d.get(&partner_cid) {
+                    // Pull SOAR saddle-point proteins onto the 3D evolutionary bridge filament!
+                    x = 0.58 * x + 0.42 * p_xyz[0];
+                    y = 0.58 * y + 0.42 * p_xyz[1];
+                    z = 0.58 * z + 0.42 * p_xyz[2];
+                }
+            }
+
+            let mut dipole_hd = 0i32;
+            if m.code_1bit.len() == ref_dipole_code.len() {
+                for i in 0..m.code_1bit.len() {
+                    dipole_hd += (m.code_1bit[i] ^ ref_dipole_code[i]).count_ones() as i32;
+                }
+            }
+
+            out.push((
+                cid,
+                p_l0,
+                format!("({},{})", m.heap_blkno, m.heap_offset),
+                m.heap_blkno as i32,
+                m.heap_offset as i16,
+                BioVec3 { x, y, z },
+                x,
+                y,
+                z,
+                rad,
+                m.f_error as f64,
+                is_bridge,
+                partner_cid,
+                dipole_hd,
+            ));
+        }
+    }
+
+    pgrx::iter::TableIterator::new(out.into_iter())
+}
+
+/// 28F. Algebraically decodes the 6 orthogonal Walsh-Hadamard pocket centroid hyperplanes (`r0..r5`)
+/// and identifies the exact SOAR knife-edge boundary hyperplane (`l2_centroid ^ soar_centroid`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_explain_walsh_centroid(
+    l2_centroid: i32,
+    soar_centroid: default!(Option<i32>, "NULL"),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(axis_idx, i16),
+        name!(bit_mask, i16),
+        name!(sign_dir, i16),
+        name!(is_soar_boundary_axis, bool),
+        name!(dipole_code, String),
+        name!(biophysical_meaning, String),
+    ),
+> {
+    let l2 = l2_centroid.clamp(0, 63);
+    let flip_mask = soar_centroid.map(|s| (l2 ^ s.clamp(0, 63)) & 0x3F).unwrap_or(0);
+
+    // Matches `pocket_layered_centroid_assign`:
+    // l2 = (l1 << 2) | l2_sub, where l1 bits 0..3 -> l2 bits 2..5 (r0..r3) and l2_sub bits 0..1 -> l2 bits 0..1 (r4..r5)
+    let specs: [(i16, i32, &str, &str, &str); 6] = [
+        (
+            0,
+            1 << 2,
+            "r0: +MW +logP -TPSA +HBA",
+            "Bulky lipophilic H-bond acceptor cleft",
+            "Compact polar low-MW pocket",
+        ),
+        (
+            1,
+            2 << 2,
+            "r1: +MW -logP +TPSA -HBD",
+            "Large polar acceptor groove (glycoside / oxyanion)",
+            "Hydrophobic H-bond donor-lined cavity",
+        ),
+        (
+            2,
+            4 << 2,
+            "r2: +logP +TPSA -Rot -Fsp3",
+            "Rigid planar aromatic / amphiphilic cleft",
+            "Flexible sp3 aliphatic / fluorocarbon tunnel",
+        ),
+        (
+            3,
+            8 << 2,
+            "r3: +MW +HBA -HBD -Rot",
+            "Pre-organized macro-acceptor scaffold",
+            "Flexible protic donor-rich binding cleft",
+        ),
+        (
+            4,
+            1,
+            "r4: +TPSA -HBA +Rot -Fsp3",
+            "Polar flexible unsaturated chain channel",
+            "Rigid saturated sp3 apolar sub-pocket",
+        ),
+        (
+            5,
+            2,
+            "r5: +MW -TPSA +HBD +Fsp3",
+            "Deep saturated aliphatic / triterpenoid pocket",
+            "Shallow solvent-exposed polar surface cleft",
+        ),
+    ];
+
+    let rows: Vec<_> = specs
+        .iter()
+        .map(|&(idx, mask, code, pos_desc, neg_desc)| {
+            let pos = (l2 & mask) != 0;
+            (
+                idx,
+                mask as i16,
+                if pos { 1i16 } else { -1i16 },
+                (flip_mask & mask) != 0,
+                code.to_string(),
+                if pos {
+                    pos_desc.to_string()
+                } else {
+                    neg_desc.to_string()
+                },
+            )
+        })
+        .collect();
+
+    pgrx::iter::TableIterator::new(rows.into_iter())
+}
 
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
@@ -23760,6 +25591,108 @@ $mgf$)
         .unwrap()
         .unwrap();
         assert!(dark_match_cos > 0.55, "In-silico Molecule MS2 prediction must match experimental Aspirin spectrum, got {}", dark_match_cos);
+    }
+
+    #[pg_test]
+    fn test_layer28_prism_page_decoder_and_3d_manifold() {
+        // 1. BioVec3 constructors, coordinate extractors, and SQL operators (`<->`, `+`, `-`)
+        let va = crate::bio_vec3(3.0, 4.0, 12.0);
+        let vb = crate::bio_vec3(0.0, 0.0, 0.0);
+        assert!((crate::bio_vec3_distance(va, vb) - 13.0).abs() < 1e-9);
+        let vc = crate::bio_vec3_sub(crate::bio_vec3_add(va, crate::bio_vec3(1.0, -2.0, 3.0)), va);
+        assert!((crate::vec_x(vc) - 1.0).abs() < 1e-9);
+        assert!((crate::vec_y(vc) + 2.0).abs() < 1e-9);
+        assert!((crate::vec_z(vc) - 3.0).abs() < 1e-9);
+
+        let sql_dist = Spi::get_one::<f64>(
+            "SELECT bio_vec3(1.0, 2.0, 2.0) <-> (bio_vec3(4.0, 6.0, 14.0) - bio_vec3(3.0, 4.0, 12.0));",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(sql_dist.abs() < 1e-9);
+
+        // 2. Walsh-Hadamard 6-bit centroid & SOAR knife-edge hyperplane decoder (`34 ^ 38 = 4` -> axis 0)
+        let walsh_rows: Vec<_> = crate::bio_explain_walsh_centroid(34, Some(38)).collect();
+        assert_eq!(walsh_rows.len(), 6);
+        assert!(walsh_rows[0].3, "Bit mask 4 (axis 0) must be flagged as SOAR boundary axis");
+        assert!(!walsh_rows[1].3);
+
+        // 3. Build a multi-clade PRISM index with chimeric boundary proteins and decode raw 8KB pages
+        Spi::run(
+            "CREATE TEMP TABLE test_l28_proteins (
+                uniprot_id text PRIMARY KEY,
+                clade text,
+                embedding halfvec(64) STORAGE PLAIN
+            );
+            INSERT INTO test_l28_proteins
+            SELECT 'L28_' || i,
+                   CASE WHEN i <= 200 THEN 'Clade_Halophile'
+                        WHEN i <= 400 THEN 'Clade_Thermophile'
+                        WHEN i <= 600 THEN 'Clade_Acidophile'
+                        ELSE 'Chimera_Bridge'
+                   END,
+                   ARRAY(
+                       SELECT (
+                           CASE
+                               WHEN i <= 200 THEN (CASE WHEN d <= 16 THEN 1.0 ELSE 0.05 END) + 0.08 * sin((i * 7 + d)::float8)
+                               WHEN i <= 400 THEN (CASE WHEN d BETWEEN 17 AND 32 THEN 1.0 ELSE 0.05 END) + 0.08 * cos((i * 11 + d)::float8)
+                               WHEN i <= 600 THEN (CASE WHEN d BETWEEN 33 AND 48 THEN 1.0 ELSE 0.05 END) + 0.08 * sin((i * 13 + d)::float8)
+                               ELSE (CASE WHEN d <= 32 THEN 0.72 ELSE 0.05 END) + 0.02 * cos((i * 5 + d)::float8)
+                           END
+                       )::float4
+                       FROM generate_series(1, 64) d
+                   )::halfvec(64)
+            FROM generate_series(1, 640) i;
+            CREATE INDEX idx_test_l28_prism ON test_l28_proteins USING prism (embedding vec16_cosine_ops) WITH (nlist = 8);",
+        )
+        .unwrap();
+
+        let (magic_hex, dim, gm_norm) = Spi::get_three::<String, i32, f64>(
+            "SELECT magic_hex, dim, global_mean_norm FROM bio_prism_metapage_info('idx_test_l28_prism'::regclass) WHERE nlist >= 4;",
+        )
+        .unwrap();
+        assert_eq!(magic_hex.unwrap(), "0x50524907");
+        assert_eq!(dim.unwrap(), 64);
+        assert!(gm_norm.unwrap() > 0.1);
+
+        let (leaf_cnt, vec_len_ok) = Spi::get_two::<i64, bool>(
+            "SELECT count(*), bool_and(array_length(centroid_vec, 1) = 64 AND centroid_norm > 0.5)
+             FROM bio_prism_extract_centroids('idx_test_l28_prism'::regclass, true)
+             WHERE level = 1;",
+        )
+        .unwrap();
+        assert!(leaf_cnt.unwrap() >= 4);
+        assert!(vec_len_ok.unwrap());
+
+        let (manifold_cnt, max_radius) = Spi::get_two::<i64, f64>(
+            "SELECT count(*), max(pos <-> bio_vec3(0.0, 0.0, 0.0))
+             FROM bio_prism_manifold_3d('idx_test_l28_prism'::regclass)
+             WHERE level = 1;",
+        )
+        .unwrap();
+        assert_eq!(manifold_cnt.unwrap(), leaf_cnt.unwrap());
+        assert!(max_radius.unwrap() > 40.0, "3D Spectral MDS manifold must spread clades across 3D space");
+
+        let bridge_resolved = Spi::get_one::<i64>(
+            "SELECT count(*)
+             FROM bio_prism_soar_bridge_graph('idx_test_l28_prism'::regclass, 32, 1) b
+             JOIN test_l28_proteins p ON p.ctid = b.sample_ctid::tid;",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(bridge_resolved >= 1, "SOAR bridge graph must resolve valid shared boundary heap TIDs");
+
+        let (proj_cnt, resolved_cnt) = Spi::get_two::<i64, i64>(
+            "WITH m AS (
+                 SELECT * FROM bio_prism_project_cluster_members_3d('idx_test_l28_prism'::regclass, ARRAY[0, 1, 2], 100)
+             )
+             SELECT count(*), count(p.uniprot_id)
+             FROM m
+             LEFT JOIN test_l28_proteins p ON p.ctid = m.ctid_text::tid;",
+        )
+        .unwrap();
+        assert!(proj_cnt.unwrap() > 0, "Member 3D projection must decode live posting entries");
+        assert_eq!(proj_cnt.unwrap(), resolved_cnt.unwrap(), "Every decoded PRISM posting TID must resolve to a live heap tuple");
     }
 }
 
