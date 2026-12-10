@@ -35,3 +35,6 @@ Welcome to the `pg_bio` video and interactive 3D tutoring directory! Every serie
 
 ### 7. [Episode 10 (Layer 25): How Distant Pockets Control Enzymes (Allosteric Relay Wires, Widest Paths & 128-Byte `PGAL` Cache)](ep08_allosteric_widest_path_and_pgal_cache/studio_deck.html)
 * [MP4 Video](ep08_allosteric_widest_path_and_pgal_cache/ep08_allosteric_widest_path_and_pgal_cache.mp4) • [Interactive Studio Deck](ep08_allosteric_widest_path_and_pgal_cache/studio_deck.html) • [Talk Track](ep08_allosteric_widest_path_and_pgal_cache/talk_track.md) • [Live SQL](ep08_allosteric_widest_path_and_pgal_cache/live_demo.sql)
+
+### 8. [Episode 11 (Swarm & Super-Organisms): 257M Swarm Edges, PRISM `SOAR` Clusters, 10-Organism 3D Stacks & 7-Phase Complex Organisms (`M1..M7`)](ep09_organism_clusters_and_complex_organisms/studio_cluster_navigator.html)
+* [MP4 Video](ep09_organism_clusters_and_complex_organisms/ep09_organism_clusters_and_complex_organisms.mp4) • [Interactive Cluster Navigator](ep09_organism_clusters_and_complex_organisms/studio_cluster_navigator.html) • [Animated GIFs](ep09_organism_clusters_and_complex_organisms/) • [Talk Track](ep09_organism_clusters_and_complex_organisms/talk_track.md) • [Live SQL](ep09_organism_clusters_and_complex_organisms/live_demo.sql)
