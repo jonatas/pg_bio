@@ -27,7 +27,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --de
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 # Install cargo-pgrx (matching the version in Cargo.toml)
-RUN cargo install --locked cargo-pgrx --version 0.17.0
+RUN cargo install --locked cargo-pgrx --version 0.20.1
 
 # Initialize pgrx pointing to the system Postgres 18
 RUN cargo pgrx init --pg18 /usr/lib/postgresql/18/bin/pg_config

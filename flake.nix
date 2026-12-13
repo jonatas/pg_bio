@@ -1,7 +1,7 @@
 {
   description = "pg_bio: bioinformatics primitives for PostgreSQL 18, as a nix flake";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
     { self, nixpkgs }:

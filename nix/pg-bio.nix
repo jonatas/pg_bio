@@ -1,7 +1,8 @@
 {
   lib,
   buildPgrxExtension,
-  cargo-pgrx_0_17_0,
+  callPackage,
+  llvmPackages_21,
   postgresql,
 }:
 
@@ -24,13 +25,24 @@
   cargoLock.lockFile = ../Cargo.lock;
 
   inherit postgresql;
-  # Must equal the pgrx version Cargo.toml pins (=0.17.0): bump both
+  # Must equal the pgrx version Cargo.toml pins (=0.20.1): bump both
   # together, or the build stops on a cargo-pgrx version mismatch.
-  cargo-pgrx = cargo-pgrx_0_17_0;
+  cargo-pgrx = callPackage ./cargo-pgrx.nix { };
 
-  # The default feature is pg13; build for the postgresql given, only.
+  # Build for the postgresql given, only.
   buildNoDefaultFeatures = true;
   buildFeatures = [ "pg${lib.versions.major postgresql.version}" ];
+
+  # pgrx 0.20 checks that the clang driver and libclang see the same
+  # compilation: the same version (21, bindgen's), the same headers and
+  # the same predefined macros. nixpkgs' wrapped clang adds its hardening
+  # flags and bindgen's hook passes -frandom-seed, so the driver is the
+  # unwrapped one and the seed is left out of bindgen's arguments.
+  preBuild = ''
+    export CLANG_PATH=${llvmPackages_21.clang-unwrapped}/bin/clang
+    BINDGEN_EXTRA_CLANG_ARGS="$(printf '%s' "$BINDGEN_EXTRA_CLANG_ARGS" | tr ' ' '\n' | grep -v '^-frandom-seed' | tr '\n' ' ')"
+    export BINDGEN_EXTRA_CLANG_ARGS
+  '';
 
   # `cargo pgrx test pg18` needs a running server inside the build; the
   # flake's pg-bio-load check loads the extension instead.

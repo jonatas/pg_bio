@@ -9,18 +9,13 @@ repository = "https://github.com/jonatas/pg_bio"
 [lib]
 crate-type = ["cdylib", "lib"]
 
-[[bin]]
-name = "pgrx_embed_pg_bio"
-path = "./src/bin/pgrx_embed.rs"
-
 [features]
-default = ["pg13"]
-pg13 = ["pgrx/pg13", "pgrx-tests/pg13" ]
-pg14 = ["pgrx/pg14", "pgrx-tests/pg14" ]
+default = ["pg18"]
 pg15 = ["pgrx/pg15", "pgrx-tests/pg15" ]
 pg16 = ["pgrx/pg16", "pgrx-tests/pg16" ]
 pg17 = ["pgrx/pg17", "pgrx-tests/pg17" ]
 pg18 = ["pgrx/pg18", "pgrx-tests/pg18" ]
+pg19 = ["pgrx/pg19", "pgrx-tests/pg19" ]
 pg_test = []
 
 [dependencies]
@@ -28,7 +23,7 @@ bio = "4.0.1"
 noodles = { version = "0.116.0", features = ["vcf", "bgzf", "core"] }
 noodles-bgzf = "0.51.0"
 pdbtbx = "0.12.0"
-pgrx = "=0.17.0"
+pgrx = "=0.20.1"
 purr = "0.9.0"
 regex = "1.13.1"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -36,7 +31,7 @@ serde_json = "1.0.151"
 ureq = { version = "3.4.2", features = ["json"] }
 
 [dev-dependencies]
-pgrx-tests = "=0.17.0"
+pgrx-tests = "=0.20.1"
 
 [profile.dev]
 panic = "unwind"
