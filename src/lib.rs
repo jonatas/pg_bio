@@ -20767,6 +20767,32 @@ fn prism_f32_le(buf: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+#[inline]
+fn prism_f16_to_f32_le(buf: &[u8], off: usize) -> f32 {
+    let h = u16::from_le_bytes([buf[off], buf[off + 1]]) as u32;
+    let sign = (h & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let mant = h & 0x03ff;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127u32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
 /// Unpacks a single 32-lane PRISM SIMD `fastscan` nibble-transposed block back into `count` (<= 32)
 /// individual `code_bytes`-length 1-bit RaBitQ byte vectors (exact inverse of `_vs_fastscan_pack_codes`).
 fn prism_unpack_fastscan_batch32(packed: &[u8], count: usize, dim: usize) -> Vec<Vec<u8>> {
@@ -21050,32 +21076,35 @@ unsafe fn prism_collect_leaf_routes(
 }
 
 #[inline]
-fn prism_posting_ref_bytes_on_page(dim: usize, flags: u16) -> Option<usize> {
+fn prism_posting_ref_bytes_on_page(dim: usize, flags: u16, usable: usize) -> Option<usize> {
     let ref_mode = flags & 0x03;
     if ref_mode == 0 {
         return Some(0);
     }
-    let ref_aligned = (dim * 4 + 7) & !7;
+    let elem_sz = if (flags & 0x20) != 0 { 2usize } else { 4usize };
+    let ref_aligned = (dim * elem_sz + 7) & !7;
     let aos_stride = (((dim + 7) >> 3) + 23) & !3;
+    let page_cap = (usable / elem_sz).max(1);
     if ref_mode == 1 {
-        if ref_aligned + aos_stride <= 8144 {
+        if ref_aligned + aos_stride <= usable {
             Some(ref_aligned)
         } else {
-            None // Entire page holds reference floats (`2036` floats)
+            None // Entire page holds reference elements
         }
     } else if ref_mode == 2 {
-        None // Entire middle page holds reference floats
+        None // Entire middle page holds reference elements
     } else {
         // `ref_mode == 3`: tail of multi-page reference vector
-        let full_pages = (dim + 2035) / 2036;
-        let consumed = full_pages.saturating_sub(1) * 2036;
-        let rem = dim.saturating_sub(consumed).min(2036);
-        Some((rem * 4 + 7) & !7)
+        let full_pages = (dim + page_cap - 1) / page_cap;
+        let consumed = full_pages.saturating_sub(1) * page_cap;
+        let rem = dim.saturating_sub(consumed).min(page_cap);
+        Some((rem * elem_sz + 7) & !7)
     }
 }
 
-/// Reads the exact uncompressed `float32[dim]` reference centroid stored at the head of a PRISM
-/// posting list (`head_blkno`), plus quick page-level telemetry (`cluster_id`, `next_blkno`, `is_fastscan`).
+/// Reads the exact uncompressed `float32[dim]` (or widened `float16[dim]` when `PRISM_POSTING_PAGE_REF16`
+/// `0x20` is set) reference centroid stored at the head of a PRISM posting list (`head_blkno`),
+/// plus quick page-level telemetry (`cluster_id`, `next_blkno`, `is_fastscan`).
 unsafe fn prism_read_exact_leaf_centroid(
     rel: pg_sys::Relation,
     head_blkno: u32,
@@ -21097,20 +21126,32 @@ unsafe fn prism_read_exact_leaf_centroid(
     let cnt = prism_u16_le(&page, sp + 8) as usize;
     let flags = prism_u16_le(&page, sp + 10);
     let is_fastscan = (flags & 0x04) != 0;
+    let is_ref16 = (flags & 0x20) != 0;
+    let elem_sz = if is_ref16 { 2usize } else { 4usize };
+    let usable = sp - 24;
+    let page_cap = (usable / elem_sz).max(1);
 
-    let ref_aligned = (meta.dim * 4 + 7) & !7;
+    let ref_aligned = (meta.dim * elem_sz + 7) & !7;
     let aos_stride = (((meta.dim + 7) >> 3) + 23) & !3;
     let mut centroid = Vec::with_capacity(meta.dim);
 
-    if ref_aligned + aos_stride <= 8144 && 24 + meta.dim * 4 <= sp {
+    let read_elem = |pg: &[u8; 8192], idx: usize| -> f32 {
+        if is_ref16 {
+            prism_f16_to_f32_le(pg, 24 + idx * 2)
+        } else {
+            prism_f32_le(pg, 24 + idx * 4)
+        }
+    };
+
+    if ref_aligned + aos_stride <= usable && 24 + meta.dim * elem_sz <= sp {
         for d in 0..meta.dim {
-            centroid.push(prism_f32_le(&page, 24 + d * 4));
+            centroid.push(read_elem(&page, d));
         }
     } else {
-        // Multi-page reference centroid (`dim > 1984`)
-        let first_n = meta.dim.min(2036);
+        // Multi-page reference centroid
+        let first_n = meta.dim.min(page_cap);
         for d in 0..first_n {
-            centroid.push(prism_f32_le(&page, 24 + d * 4));
+            centroid.push(read_elem(&page, d));
         }
         let mut cur_blk = next_blk;
         while centroid.len() < meta.dim && cur_blk != PRISM_INVALID_BLKNO && cur_blk < meta.total_blocks {
@@ -21122,9 +21163,10 @@ unsafe fn prism_read_exact_leaf_centroid(
                 break;
             }
             next_blk = prism_u32_le(&page, csp);
-            let take = (meta.dim - centroid.len()).min(2036);
+            let c_cap = ((csp - 24) / elem_sz).max(1);
+            let take = (meta.dim - centroid.len()).min(c_cap);
             for d in 0..take {
-                centroid.push(prism_f32_le(&page, 24 + d * 4));
+                centroid.push(read_elem(&page, d));
             }
             cur_blk = next_blk;
         }
@@ -21146,7 +21188,7 @@ unsafe fn prism_read_exact_leaf_centroid(
         if p_cnt == 0 || (p_flg & 0x08) != 0 {
             return;
         }
-        let Some(r_bytes) = prism_posting_ref_bytes_on_page(meta.dim, p_flg) else {
+        let Some(r_bytes) = prism_posting_ref_bytes_on_page(meta.dim, p_flg, p_sp - 24) else {
             return;
         };
         let d_off = 24 + r_bytes;
@@ -21241,7 +21283,7 @@ unsafe fn prism_walk_cluster_members(
         let code_bytes_on_page = prism_u16_le(&page, sp + 14) as usize;
 
         if (flags & 0x08) == 0 {
-            if let Some(ref_bytes) = prism_posting_ref_bytes_on_page(meta.dim, flags) {
+            if let Some(ref_bytes) = prism_posting_ref_bytes_on_page(meta.dim, flags, sp - 24) {
                 let d_off = 24 + ref_bytes;
                 if (flags & 0x04) != 0 {
                     // Fastscan page: `ceil(cnt / 32)` 580B metadata blocks + `code_bytes_on_page` stream
