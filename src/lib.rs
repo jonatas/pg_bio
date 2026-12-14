@@ -9824,6 +9824,17 @@ pub struct BioVecInt8G128 {
     pub quants: [i8; BIO_VEC_G128_DIM],
 }
 
+// pgrx 0.20 asks for Default in PgVarlena::new; std derives it for arrays
+// of at most 32 elements, so this one is written out: all zeroes.
+impl Default for BioVecInt8G128 {
+    fn default() -> Self {
+        Self {
+            scales_f16: [0; BIO_VEC_G128_GROUPS],
+            quants: [0; BIO_VEC_G128_DIM],
+        }
+    }
+}
+
 impl serde::Serialize for BioVecInt8G128 {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -20707,12 +20718,13 @@ struct PrismPostingMember {
 
 #[inline]
 unsafe fn prism_read_page_8k(rel: pg_sys::Relation, blkno: u32, out: &mut [u8; 8192]) -> bool {
-    pg_sys::check_for_interrupts!();
+    pgrx::check_for_interrupts();
     let buf = pg_sys::ReadBuffer(rel, blkno);
     if !pg_sys::BufferIsValid(buf) {
         return false;
     }
-    pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
+    // PostgreSQL 19 takes a BufferLockMode (unsigned) where 18 took an int.
+    pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as _);
     let page_ptr = pg_sys::BufferGetPage(buf) as *const u8;
     let page_sz = pg_sys::BufferGetPageSize(buf);
     let copy_len = page_sz.min(8192);
