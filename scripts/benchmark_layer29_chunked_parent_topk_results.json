@@ -1,0 +1,42 @@
+{
+  "layer": "Layer 29: Chunk-Aware Parent Top-K Fastscan Heaps, Dual-Domain Co-Hit Linker Gates & Clade-Diverse PRISM",
+  "multipocket_16b_fastscan_vs_python": {
+    "n_proteins": 3000,
+    "n_pockets": 15000,
+    "python_pull_p50_ms": 117.06,
+    "pg19_in_db_fastscan_p50_ms": 37.51,
+    "speedup_vs_python": 3.12
+  },
+  "live_2m_prism_bounded_doubling": {
+    "queries": 12,
+    "unbounded_cursor_p50_ms": 433.784,
+    "static_overfetch_1000_p50_ms": 94.662,
+    "bounded_doubling_p50_ms": 2.734,
+    "speedup_vs_unbounded_cursor": 158.64,
+    "speedup_vs_static_1000": 34.62
+  },
+  "compiled_rust_2stage_1280bit_rabitq_summary": {
+    "repeat_superfamily_recall_at_40_heap_reads": {
+      "chunk_blind_pct": 10.0,
+      "parent_aware_pct": 73.33,
+      "recall_gain_ratio": 7.33
+    },
+    "repeat_superfamily_parent_aware_r140": {
+      "p50_us": 397.5,
+      "heap_reads": 140,
+      "recall_at_10_pct": 90.67,
+      "speedup_vs_chunk_blind_m600": 4.78,
+      "heap_read_reduction_vs_m600": 17.14
+    },
+    "dual_domain_cohit_linker_6aa": {
+      "self_join_m600_p50_us": 3860.5,
+      "self_join_m600_heap_reads": 4800,
+      "self_join_m600_recall_pct": 27.33,
+      "stage1_cohit_parent_heap_p50_us": 572.0,
+      "stage1_cohit_parent_heap_reads": 80,
+      "stage1_cohit_parent_recall_pct": 64.67,
+      "speedup": 6.75,
+      "heap_read_reduction": 60.0
+    }
+  }
+}

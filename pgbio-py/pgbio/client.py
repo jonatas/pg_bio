@@ -30,6 +30,9 @@ from .models import (
     BioSensitivityRankResult,
     BioBinderCounterscreenResult,
     BioMsmsDereplicationResult,
+    BioParentTopKHit,
+    BioDualCoHitResult,
+    BioDiverseHomologHit,
 )
 
 class PgBioClient:
@@ -1837,4 +1840,149 @@ class PgBioClient:
                     )
                     for r in cur.fetchall()
                 ]
+
+    def search_parent_topk_chunks(
+        self,
+        parent_ids: List[str],
+        chunk_ids: List[int],
+        scores: List[float],
+        top_k: int = 10,
+    ) -> List[BioParentTopKHit]:
+        """
+        ParadeDB-inspired single-pass Parent-Aware Top-K streaming aggregation (`bio_parent_topk_agg`):
+        enforces `parent_id` uniqueness directly inside the evaluation heap so repeat-rich proteins
+        (WD40, Ankyrin, LRR, Zn-finger) or multi-pocket conformers never crowd out distinct parent hits.
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH agg AS (
+                        SELECT bio_parent_topk_agg(u.pid, u.cid, u.sc, %s) AS h
+                        FROM unnest(%s::text[], %s::integer[], %s::float8[]) AS u(pid, cid, sc)
+                    )
+                    SELECT rank, parent_id, winning_chunk_id, best_score, siblings_admitted
+                    FROM agg, LATERAL bio_unnest_parent_topk(agg.h)
+                    ORDER BY rank ASC;
+                    """,
+                    (top_k, parent_ids, chunk_ids, scores),
+                )
+                return [
+                    BioParentTopKHit(
+                        rank=int(r[0]),
+                        parent_id=r[1],
+                        winning_chunk_id=int(r[2]),
+                        best_score=float(r[3]),
+                        siblings_admitted=int(r[4]),
+                    )
+                    for r in cur.fetchall()
+                ]
+
+    def search_dual_domain_cohits(
+        self,
+        chunks: List[Dict[str, Any]],
+        query_vec_a: List[float],
+        query_vec_b: List[float],
+        min_linker_aa: int = 6,
+        top_k: int = 10,
+    ) -> List[BioDualCoHitResult]:
+        """
+        Single-pass chimeric multi-domain & bivalent `pSLiM` tether search (`bio_dual_cohit_topk_agg`):
+        encodes chunks into zero-TOAST 256-bit Walsh-Hadamard RaBitQ sketches (`BioChunkSketch`),
+        intersects `query_vec_a` and `query_vec_b` per `parent_id` with non-overlapping linker enforcement
+        (`linker_gap >= min_linker_aa`), and returns the top-K distinct chimeric parents.
+        """
+        pids = [str(c["parent_id"]) for c in chunks]
+        cids = [int(c["chunk_id"]) for c in chunks]
+        starts = [int(c["start_pos"]) for c in chunks]
+        ends = [int(c["end_pos"]) for c in chunks]
+        vecs_json = json.dumps([list(c["vec"]) for c in chunks])
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH parsed_vecs AS (
+                        SELECT ord::integer AS idx,
+                               ARRAY(SELECT jsonb_array_elements_text(elem)::float4) AS v
+                        FROM jsonb_array_elements(%s::jsonb) WITH ORDINALITY AS t(elem, ord)
+                    ),
+                    meta AS (
+                        SELECT ord::integer AS idx, pid, cid, st, en
+                        FROM unnest(%s::text[], %s::integer[], %s::integer[], %s::integer[])
+                             WITH ORDINALITY AS u(pid, cid, st, en, ord)
+                    ),
+                    qa_qb AS (
+                        SELECT bio_chunk_sketch(-1, 1, 32, %s::float4[]) AS qa,
+                               bio_chunk_sketch(-2, 1, 32, %s::float4[]) AS qb
+                    ),
+                    agg AS (
+                        SELECT bio_dual_cohit_topk_agg(
+                                   m.pid,
+                                   bio_chunk_sketch(m.cid, m.st, m.en, pv.v),
+                                   q.qa,
+                                   q.qb,
+                                   %s,
+                                   %s
+                               ) AS ch
+                        FROM meta m
+                        JOIN parsed_vecs pv ON pv.idx = m.idx
+                        CROSS JOIN qa_qb q
+                    )
+                    SELECT rank, parent_id, chunk_a_id, chunk_b_id, linker_gap_aa, dist_a, dist_b, combined_score
+                    FROM agg, LATERAL bio_unnest_dual_cohit_topk(agg.ch)
+                    ORDER BY rank ASC;
+                    """,
+                    (vecs_json, pids, cids, starts, ends, query_vec_a, query_vec_b, min_linker_aa, top_k),
+                )
+                return [
+                    BioDualCoHitResult(
+                        rank=int(r[0]),
+                        parent_id=r[1],
+                        chunk_a_id=int(r[2]),
+                        chunk_b_id=int(r[3]),
+                        linker_gap_aa=int(r[4]),
+                        dist_a=float(r[5]),
+                        dist_b=float(r[6]),
+                        combined_score=float(r[7]),
+                    )
+                    for r in cur.fetchall()
+                ]
+
+    def search_homologs_diverse(
+        self,
+        target_uniprot_id: str,
+        limit: int = 10,
+        policy_name: str = "clade_diverse_homologs",
+        max_distance: float = 0.45,
+        len_tolerance: float = 0.35,
+        min_entropy: float = 1.8,
+    ) -> List[BioDiverseHomologHit]:
+        """
+        Bounded adaptive LIMIT-doubling clade/genus-diverse homolog search (`pg_bio_search_homologs_diverse`):
+        preserves explicit `LIMIT` pushdown into `pg_vectorsearch` PRISM while guaranteeing `limit`
+        distinct evolutionary clades enter Stage-2 `<~>` Smith-Waterman alignment.
+        """
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT rank, uniprot_id, clade_key, name, cosine_distance, hybrid_score, adaptive_limit_used
+                    FROM pg_bio_search_homologs_diverse(%s, %s, %s, %s, %s, %s)
+                    ORDER BY rank ASC;
+                    """,
+                    (target_uniprot_id, limit, policy_name, max_distance, len_tolerance, min_entropy),
+                )
+                return [
+                    BioDiverseHomologHit(
+                        rank=int(r[0]),
+                        uniprot_id=r[1],
+                        clade_key=r[2],
+                        name=r[3] or "",
+                        cosine_distance=float(r[4]),
+                        hybrid_score=float(r[5]),
+                        adaptive_limit_used=int(r[6]),
+                    )
+                    for r in cur.fetchall()
+                ]
+
 

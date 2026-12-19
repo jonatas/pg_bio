@@ -427,3 +427,36 @@ class BioMsmsDereplicationResult:
     precursor_mass_shift_da: float
     dereplication_verdict: str
 
+
+@dataclass
+class BioParentTopKHit:
+    rank: int
+    parent_id: str
+    winning_chunk_id: int
+    best_score: float
+    siblings_admitted: int
+
+
+@dataclass
+class BioDualCoHitResult:
+    rank: int
+    parent_id: str
+    chunk_a_id: int
+    chunk_b_id: int
+    linker_gap_aa: int
+    dist_a: float
+    dist_b: float
+    combined_score: float
+
+
+@dataclass
+class BioDiverseHomologHit:
+    rank: int
+    uniprot_id: str
+    clade_key: str
+    name: str
+    cosine_distance: float
+    hybrid_score: float
+    adaptive_limit_used: int
+
+

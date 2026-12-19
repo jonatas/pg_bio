@@ -1,8 +1,34 @@
 {
   "schema_version": "1.0",
-  "last_synced_at": "2026-11-30T13:05:41.900121+00:00",
+  "last_synced_at": "2026-12-19T00:20:51.065169+00:00",
   "database_uri": "postgresql://localhost:28818/bio_demo",
   "research_attempts": [
+    {
+      "attempt_id": 209,
+      "attempt_code": "ATT-2026-12-18-CHUNKED-PARENT-TOPK-COHIT",
+      "run_date": "2026-12-18",
+      "category": "Postgres_Systems",
+      "paper_title": "Layer 29: Chunk-Aware Parent Top-K Fastscan Heaps, Dual-Domain Co-Hit Linker Gates & Bounded-Doubling Clade-Diverse PRISM Search",
+      "paper_ref": "https://www.paradedb.com/blog/chunked-vector-search | PR #28",
+      "pg_strategy": "Zero-TOAST 256-bit FJLT Walsh-Hadamard BioChunkSketch (<-> in 4 POPCNT instructions), parallel-safe bio_parent_topk_agg and bio_dual_cohit_topk_agg streaming heaps with cross-worker COMBINEFUNC, official bio_chunk_dedup_policies catalog + chunk_policy.* DSL, and bounded LIMIT-doubling pg_bio_search_homologs_diverse.",
+      "worktree_path": ".worktrees/layer29-chunked-parent-topk-cohit",
+      "branch_name": "feat/layer29-chunked-parent-topk-cohit",
+      "status": "PR_Opened",
+      "theory_test_name": "test_layer29",
+      "benchmark_summary": {
+        "dual_cohit_speedup": "6.75x (572 us vs 3860.5 us, 60x fewer heap reads, 64.67% vs 27.33% recall)",
+        "multipocket_16b_fastscan": "37.51 ms vs 117.06 ms Python pull (3.12x faster, 100% recall)",
+        "prism_bounded_doubling_2m": "2.73 ms vs 433.78 ms unbounded cursor (158.64x faster) & 94.66 ms LIMIT 1000 (34.62x faster)",
+        "repeat_superfamily_speedup": "4.78x (397.5 us vs 1900.8 us, 17.1x fewer heap reads)"
+      },
+      "pr_number": 28,
+      "pr_url": "https://github.com/jonatas/pg_bio/pull/28",
+      "blog_post_slug": null,
+      "video_backlog_id": null,
+      "notes": "All 4 cargo pgrx test pg19 tests + Layer 28 regression passed; executed notebook experiments/25_chunked_parent_topk_and_dual_domain_cohit.ipynb included.",
+      "created_at": "2026-12-18 21:20:51.059681-03",
+      "updated_at": "2026-12-18 21:20:51.059681-03"
+    },
     {
       "attempt_id": 141,
       "attempt_code": "ATT-2026-11-28-SIMD-POPCNT-BITMAP-GIST-SUPPORT",
@@ -289,7 +315,7 @@
       "video_backlog_id": 29,
       "notes": "Merged in PR #20, published blog post on ideia.me, and rendered Episode 07 Veritasium-style video (ep05_ipsae_minipae_cofolding_gate).",
       "created_at": "2026-11-26 18:25:41.143486-03",
-      "updated_at": "2026-11-30 10:05:41.8902-03"
+      "updated_at": "2026-12-18 21:20:51.047243-03"
     },
     {
       "attempt_id": 17,
@@ -362,7 +388,7 @@
       "video_backlog_id": 2,
       "notes": "Merged in PR #19; tying together with PR #16 in unified blog post and video backlog.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-30 10:05:41.8902-03"
+      "updated_at": "2026-12-18 21:20:51.047243-03"
     },
     {
       "attempt_id": 4,
@@ -388,7 +414,7 @@
       "video_backlog_id": 1,
       "notes": "Merged in PR #16; tying together with PR #19 in unified blog post and video backlog.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-30 10:05:41.8902-03"
+      "updated_at": "2026-12-18 21:20:51.047243-03"
     },
     {
       "attempt_id": 3,
@@ -413,7 +439,7 @@
       "video_backlog_id": null,
       "notes": "Merged in PR #15 and published on ideia.me.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-30 10:05:41.8902-03"
+      "updated_at": "2026-12-18 21:20:51.047243-03"
     },
     {
       "attempt_id": 2,
@@ -437,7 +463,7 @@
       "video_backlog_id": null,
       "notes": "Merged in PR #14 and published on ideia.me.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-30 10:05:41.8902-03"
+      "updated_at": "2026-12-18 21:20:51.047243-03"
     },
     {
       "attempt_id": 1,
@@ -462,7 +488,7 @@
       "video_backlog_id": null,
       "notes": "Merged in PR #13 and published on ideia.me.",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-30 10:05:41.8902-03"
+      "updated_at": "2026-12-18 21:20:51.047243-03"
     }
   ],
   "video_backlog": [
@@ -479,7 +505,7 @@
       "speedup_metric": "20.96x faster than Python/RDKit pull (1.65 ms/complex across 120 complexes)",
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-30 10:05:41.8902-03"
+      "updated_at": "2026-12-18 21:20:51.047243-03"
     },
     {
       "video_id": 2,
@@ -494,7 +520,7 @@
       "speedup_metric": "2.09M EnzRef 1280-D triplets/sec/core & 617.8k ZCA-whitened SLiM windows/sec/core",
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-26 18:23:36.957411-03",
-      "updated_at": "2026-11-30 10:05:41.8902-03"
+      "updated_at": "2026-12-18 21:20:51.047243-03"
     },
     {
       "video_id": 29,
@@ -509,7 +535,7 @@
       "speedup_metric": "+0.7065 IDR rescue (ipTM 0.1250 -> ipSAE 0.8315) + 194.13x smaller inline CSR (26,316 complexes/sec/core)",
       "status": "Published_IdeiaMe",
       "created_at": "2026-11-27 09:38:12.46352-03",
-      "updated_at": "2026-11-30 10:05:41.8902-03"
+      "updated_at": "2026-12-18 21:20:51.047243-03"
     },
     {
       "video_id": 60,
