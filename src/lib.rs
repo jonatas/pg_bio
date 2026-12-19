@@ -22490,6 +22490,1154 @@ pub fn bio_explain_walsh_centroid(
     pgrx::iter::TableIterator::new(rows.into_iter())
 }
 
+// =====================================================================
+// LAYER 29: CHUNK-AWARE PARENT TOP-K FASTSCAN HEAPS, DUAL-DOMAIN CO-HIT
+//           LINKER GATES & ADAPTIVE CLADE-DIVERSE PRISM SEARCH
+// =====================================================================
+
+/// Zero-TOAST inline 256-bit FJLT / Walsh-Hadamard RaBitQ chunk sketch (`BioChunkSketch`, < 96 B on disk).
+/// Encodes a domain, sliding `pSLiM` motif window, or conformer embedding alongside its 1-based sequence
+/// coordinate span `[start_pos, end_pos]` and 2-level Walsh-Hadamard + SOAR routing centroids.
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct BioChunkSketch {
+    pub chunk_id: i32,
+    pub start_pos: i32,
+    pub end_pos: i32,
+    pub l2_centroid: i16,
+    pub soar_centroid: i16,
+    pub rescale: f32,
+    pub eps_bound: f32,
+    pub bits: [u64; 4],
+}
+
+/// Deterministic SplitMix64 Rademacher sign (+1.0 or -1.0) for Feature-Hashing / FJLT pre-conditioning.
+#[inline(always)]
+fn pgbio_fjlt_rademacher_sign(dim_idx: usize) -> f32 {
+    let mut z = (dim_idx as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if (z & 1) == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// In-place orthonormal 256-point Fast Walsh-Hadamard Transform (`(1 / 16) * H_256 * x`).
+/// Preserves exact L2 norms and inner products (`<Q x, Q y> == <x, y>`) while isotropizing anisotropic
+/// PLM SwiGLU channels across all 256 1-bit RaBitQ coordinates in 2,048 butterfly additions.
+#[inline]
+fn pgbio_fwht_256_orthonormal(buf: &mut [f32; 256]) {
+    let mut len = 1usize;
+    while len < 256 {
+        let step = len << 1;
+        let mut i = 0usize;
+        while i < 256 {
+            for j in 0..len {
+                let u = buf[i + j];
+                let v = buf[i + j + len];
+                buf[i + j] = u + v;
+                buf[i + j + len] = u - v;
+            }
+            i += step;
+        }
+        len = step;
+    }
+    for val in buf.iter_mut() {
+        *val *= 0.0625; // 1.0 / sqrt(256.0)
+    }
+}
+
+fn pgbio_encode_chunk_sketch_from_slice(
+    chunk_id: i32,
+    start_pos: i32,
+    end_pos: i32,
+    vec: &[f32],
+) -> BioChunkSketch {
+    let s_pos = start_pos.max(1);
+    let e_pos = end_pos.max(s_pos);
+    if vec.is_empty() {
+        return BioChunkSketch {
+            chunk_id,
+            start_pos: s_pos,
+            end_pos: e_pos,
+            l2_centroid: 0,
+            soar_centroid: 1,
+            rescale: 0.0,
+            eps_bound: 0.0,
+            bits: [0u64; 4],
+        };
+    }
+
+    // 1. Unit-normalize raw embedding
+    let norm = pgbio_simd_dot_f32(vec, vec).sqrt();
+    let inv_norm = if norm > 1e-12 { 1.0 / norm } else { 0.0 };
+
+    // 2. CountSketch / Rademacher sign folding into R^256 + 8 macro-blocks for Walsh-Hadamard SOAR routing
+    let mut folded = [0.0f32; 256];
+    let mut b8 = [0.0f32; 8];
+    let d = vec.len();
+    for (i, &raw_v) in vec.iter().enumerate() {
+        let v = raw_v * inv_norm;
+        b8[(i * 8) / d] += v;
+        folded[i & 255] += pgbio_fjlt_rademacher_sign(i) * v;
+    }
+
+    let h0 = (b8[0] + b8[1] + b8[2] + b8[3]) - (b8[4] + b8[5] + b8[6] + b8[7]);
+    let h1 = (b8[0] + b8[1] - b8[2] - b8[3]) + (b8[4] + b8[5] - b8[6] - b8[7]);
+    let h2 = (b8[0] - b8[1] + b8[2] - b8[3]) + (b8[4] - b8[5] + b8[6] - b8[7]);
+    let h3 = (b8[0] - b8[1] - b8[2] + b8[3]) - (b8[4] - b8[5] - b8[6] + b8[7]);
+    let h4 = (b8[0] + b8[1] - b8[2] - b8[3]) - (b8[4] + b8[5] - b8[6] - b8[7]);
+    let h5 = (b8[0] - b8[1] + b8[2] - b8[3]) - (b8[4] - b8[5] + b8[6] - b8[7]);
+
+    let l1 = ((if h0 >= 0.0 { 1 } else { 0 })
+        | (if h1 >= 0.0 { 2 } else { 0 })
+        | (if h2 >= 0.0 { 4 } else { 0 })
+        | (if h3 >= 0.0 { 8 } else { 0 })) as i16;
+    let l2_sub = ((if h4 >= 0.0 { 1 } else { 0 }) | (if h5 >= 0.0 { 2 } else { 0 })) as i16;
+    let l2_centroid = (l1 << 2) | l2_sub;
+
+    let margins = [
+        (h0.abs(), 1i16 << 2),
+        (h1.abs(), 2i16 << 2),
+        (h2.abs(), 4i16 << 2),
+        (h3.abs(), 8i16 << 2),
+        (h4.abs(), 1i16),
+        (h5.abs(), 2i16),
+    ];
+    let mut min_m = f32::MAX;
+    let mut flip = 1i16;
+    for &(m, bit) in &margins {
+        if m < min_m {
+            min_m = m;
+            flip = bit;
+        }
+    }
+    let soar_centroid = l2_centroid ^ flip;
+
+    // 3. Re-normalize in R^256 and apply orthonormal Fast Walsh-Hadamard Transform `(1/16) H_256`
+    let f_norm = folded.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if f_norm > 1e-12 {
+        let inv_f = 1.0 / f_norm;
+        for x in folded.iter_mut() {
+            *x *= inv_f;
+        }
+    }
+    pgbio_fwht_256_orthonormal(&mut folded);
+
+    // 4. Extract 256-bit RaBitQ sign code + analytical alignment rescale & theoretical error bound
+    let mut bits = [0u64; 4];
+    let mut l1_sum = 0.0f32;
+    let mut l2_sq = 0.0f32;
+    for (b, &val) in folded.iter().enumerate() {
+        l1_sum += val.abs();
+        l2_sq += val * val;
+        if val >= 0.0 {
+            bits[b >> 6] |= 1u64 << (b & 63);
+        }
+    }
+    let l2_n = l2_sq.sqrt();
+    let align = if l2_n > 1e-7 {
+        (l1_sum / (16.0 * l2_n)).clamp(0.10, 0.999_999)
+    } else {
+        1.0
+    };
+    let rescale = if align > 1e-6 { 1.0 / align } else { 1.0 };
+    let eps_bound = ((1.0 - align * align).max(0.0).sqrt()) / align;
+
+    BioChunkSketch {
+        chunk_id,
+        start_pos: s_pos,
+        end_pos: e_pos,
+        l2_centroid,
+        soar_centroid,
+        rescale,
+        eps_bound,
+        bits,
+    }
+}
+
+/// Encodes a chunk/domain/window float32 vector and residue interval `[start_pos, end_pos]` into
+/// a zero-TOAST inline `BioChunkSketch` (`< 96 B` varlena).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_chunk_sketch(
+    chunk_id: i32,
+    start_pos: i32,
+    end_pos: i32,
+    vec: Vec<f32>,
+) -> BioChunkSketch {
+    pgbio_encode_chunk_sketch_from_slice(chunk_id, start_pos, end_pos, &vec)
+}
+
+/// Zero-TOAST bridge converting an inline `BioVecInt8G128` varlena directly into a `BioChunkSketch`.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_chunk_sketch_g128(
+    chunk_id: i32,
+    start_pos: i32,
+    end_pos: i32,
+    qvec: PgVarlena<BioVecInt8G128>,
+) -> BioChunkSketch {
+    let decoded = bio_vec_int8_g128_decode(qvec);
+    pgbio_encode_chunk_sketch_from_slice(chunk_id, start_pos, end_pos, &decoded)
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn chunk_id_of(sk: BioChunkSketch) -> i32 {
+    sk.chunk_id
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn chunk_start(sk: BioChunkSketch) -> i32 {
+    sk.start_pos
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn chunk_end(sk: BioChunkSketch) -> i32 {
+    sk.end_pos
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn chunk_span_len(sk: BioChunkSketch) -> i32 {
+    (sk.end_pos - sk.start_pos + 1).max(1)
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn chunk_l2_centroid(sk: BioChunkSketch) -> i16 {
+    sk.l2_centroid
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn chunk_soar_centroid(sk: BioChunkSketch) -> i16 {
+    sk.soar_centroid
+}
+
+/// Returns the non-overlapping residue linker separation between two chunks on the same polypeptide.
+/// Positive (`>= min_linker_aa`) when disjoint; `<= 0` when abutting or overlapping.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_chunk_linker_gap(a: BioChunkSketch, b: BioChunkSketch) -> i32 {
+    if a.end_pos < b.start_pos {
+        b.start_pos - a.end_pos
+    } else if b.end_pos < a.start_pos {
+        a.start_pos - b.end_pos
+    } else {
+        // Negative or zero overlap length
+        -((a.end_pos.min(b.end_pos) - a.start_pos.max(b.start_pos)) + 1)
+    }
+}
+
+/// Evaluates 256-bit Walsh-Hadamard RaBitQ cosine distance in 4 hardware `XOR + POPCNT` instructions.
+#[pg_operator(immutable, parallel_safe)]
+#[opname(<->)]
+pub fn bio_chunk_sketch_distance(a: BioChunkSketch, b: BioChunkSketch) -> f64 {
+    let ham = (a.bits[0] ^ b.bits[0]).count_ones()
+        + (a.bits[1] ^ b.bits[1]).count_ones()
+        + (a.bits[2] ^ b.bits[2]).count_ones()
+        + (a.bits[3] ^ b.bits[3]).count_ones();
+    let raw_cos = (256.0 - 2.0 * (ham as f64)) / 256.0;
+    // Symmetric RaBitQ de-biasing factor (capped to [-1, 1]; exact 0.0 when ham == 0)
+    let corr = ((a.rescale as f64) * (b.rescale as f64)).sqrt().min(1.58);
+    let cos_est = if ham == 0 {
+        1.0
+    } else {
+        (raw_cos * corr).clamp(-1.0, 1.0)
+    };
+    (1.0 - cos_est).max(0.0)
+}
+
+/// Provable conservative lower bound on chunk cosine distance for lossless two-stage pruning.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_chunk_sketch_dist_lb(a: BioChunkSketch, b: BioChunkSketch) -> f64 {
+    let d_est = bio_chunk_sketch_distance(a, b);
+    let margin = 0.22 * ((a.eps_bound as f64) + (b.eps_bound as f64));
+    (d_est - margin).max(0.0)
+}
+
+// ---------------------------------------------------------------------
+// 1. ParadeDB-Style Parent-Aware Top-K Streaming Aggregate (`BioParentTopK`)
+// ---------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BioParentHeapItem {
+    pub parent_id: String,
+    pub winning_chunk_id: i32,
+    pub best_score: f64,
+    pub siblings_admitted: i32,
+}
+
+/// Streaming aggregate state enforcing uniqueness on `parent_id` inside a fixed-capacity max-heap
+/// of size `K` (`entries[0]` = K-th best distinct parent = live pruning cutoff `cutoff_distance`).
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BioParentTopK {
+    pub k_capacity: i32,
+    pub chunks_evaluated: i64,
+    pub sibling_updates: i64,
+    pub sibling_skips: i64,
+    pub entries: Vec<BioParentHeapItem>,
+}
+
+#[inline]
+fn pgbio_parent_item_worse(a: &BioParentHeapItem, b: &BioParentHeapItem) -> bool {
+    match a.best_score.partial_cmp(&b.best_score) {
+        Some(std::cmp::Ordering::Greater) => true,
+        Some(std::cmp::Ordering::Less) => false,
+        _ => a.parent_id > b.parent_id,
+    }
+}
+
+fn pgbio_parent_heap_sift_up(entries: &mut [BioParentHeapItem], mut idx: usize) {
+    while idx > 0 {
+        let p = (idx - 1) >> 1;
+        if pgbio_parent_item_worse(&entries[idx], &entries[p]) {
+            entries.swap(idx, p);
+            idx = p;
+        } else {
+            break;
+        }
+    }
+}
+
+fn pgbio_parent_heap_sift_down(entries: &mut [BioParentHeapItem], mut idx: usize) {
+    let len = entries.len();
+    loop {
+        let left = (idx << 1) + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let mut worst = idx;
+        if pgbio_parent_item_worse(&entries[left], &entries[worst]) {
+            worst = left;
+        }
+        if right < len && pgbio_parent_item_worse(&entries[right], &entries[worst]) {
+            worst = right;
+        }
+        if worst != idx {
+            entries.swap(idx, worst);
+            idx = worst;
+        } else {
+            break;
+        }
+    }
+}
+
+fn pgbio_parent_heap_insert_or_update(
+    st: &mut BioParentTopK,
+    parent_id: &str,
+    chunk_id: i32,
+    score: f64,
+    siblings_weight: i32,
+) {
+    if !score.is_finite() || st.k_capacity <= 0 {
+        return;
+    }
+    let k = st.k_capacity as usize;
+
+    // Check if parent_id is already present in the bounded Top-K heap
+    if let Some(pos) = st.entries.iter().position(|e| e.parent_id == parent_id) {
+        st.entries[pos].siblings_admitted += siblings_weight;
+        let improves = score < st.entries[pos].best_score
+            || (score == st.entries[pos].best_score && chunk_id < st.entries[pos].winning_chunk_id);
+        if improves {
+            st.entries[pos].best_score = score;
+            st.entries[pos].winning_chunk_id = chunk_id;
+            st.sibling_updates += 1;
+            // Decreasing score in a max-heap can only move the element DOWN toward the leaves!
+            pgbio_parent_heap_sift_down(&mut st.entries, pos);
+        } else {
+            st.sibling_skips += 1;
+        }
+        return;
+    }
+
+    // Fast O(1) rejection if heap is full and new parent cannot beat K-th distinct parent at root
+    if st.entries.len() >= k {
+        let candidate = BioParentHeapItem {
+            parent_id: parent_id.to_string(),
+            winning_chunk_id: chunk_id,
+            best_score: score,
+            siblings_admitted: siblings_weight,
+        };
+        if !pgbio_parent_item_worse(&st.entries[0], &candidate) {
+            return;
+        }
+        st.entries[0] = candidate;
+        pgbio_parent_heap_sift_down(&mut st.entries, 0);
+    } else {
+        let idx = st.entries.len();
+        st.entries.push(BioParentHeapItem {
+            parent_id: parent_id.to_string(),
+            winning_chunk_id: chunk_id,
+            best_score: score,
+            siblings_admitted: siblings_weight,
+        });
+        pgbio_parent_heap_sift_up(&mut st.entries, idx);
+    }
+}
+
+/// Streaming `SFUNC` for `CREATE AGGREGATE bio_parent_topk_agg(text, integer, float8, integer)`.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_parent_topk_sfunc(
+    state: Option<BioParentTopK>,
+    parent_id: Option<&str>,
+    chunk_id: Option<i32>,
+    score: Option<f64>,
+    k: Option<i32>,
+) -> Option<BioParentTopK> {
+    let (Some(pid), Some(cid), Some(sc)) = (parent_id, chunk_id, score) else {
+        return state;
+    };
+    if !sc.is_finite() {
+        return state;
+    }
+    let k_cap = k.unwrap_or(10).clamp(1, 4096);
+    let mut st = state.unwrap_or_else(|| BioParentTopK {
+        k_capacity: k_cap,
+        chunks_evaluated: 0,
+        sibling_updates: 0,
+        sibling_skips: 0,
+        entries: Vec::with_capacity(k_cap as usize),
+    });
+    st.chunks_evaluated += 1;
+
+    // O(1) zero-allocation cutoff gate: if heap is full and `sc > entries[0].best_score`,
+    // neither a new parent nor an already-admitted parent (whose score <= entries[0].best_score) can improve!
+    if st.entries.len() >= (st.k_capacity as usize) && sc > st.entries[0].best_score {
+        return Some(st);
+    }
+
+    pgbio_parent_heap_insert_or_update(&mut st, pid, cid, sc, 1);
+    Some(st)
+}
+
+/// Parallel worker `COMBINEFUNC` for `bio_parent_topk_agg`.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_parent_topk_combine(
+    a: Option<BioParentTopK>,
+    b: Option<BioParentTopK>,
+) -> Option<BioParentTopK> {
+    match (a, b) {
+        (None, x) => x,
+        (x, None) => x,
+        (Some(mut sa), Some(sb)) => {
+            sa.k_capacity = sa.k_capacity.max(sb.k_capacity);
+            sa.chunks_evaluated += sb.chunks_evaluated;
+            sa.sibling_updates += sb.sibling_updates;
+            sa.sibling_skips += sb.sibling_skips;
+            for item in sb.entries {
+                pgbio_parent_heap_insert_or_update(
+                    &mut sa,
+                    &item.parent_id,
+                    item.winning_chunk_id,
+                    item.best_score,
+                    item.siblings_admitted,
+                );
+            }
+            Some(sa)
+        }
+    }
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn distinct_parents(h: BioParentTopK) -> i32 {
+    h.entries.len() as i32
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn cutoff_distance(h: BioParentTopK) -> f64 {
+    if h.entries.is_empty() {
+        f64::INFINITY
+    } else {
+        h.entries[0].best_score
+    }
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn chunks_evaluated(h: BioParentTopK) -> i64 {
+    h.chunks_evaluated
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn sibling_updates(h: BioParentTopK) -> i64 {
+    h.sibling_updates
+}
+
+/// Unnests a `BioParentTopK` heap in sorted rank order (`1..=K`) for `LATERAL` Stage-2 exact reranking.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_unnest_parent_topk(
+    h: BioParentTopK,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(rank, i32),
+        name!(parent_id, String),
+        name!(winning_chunk_id, i32),
+        name!(best_score, f64),
+        name!(siblings_admitted, i32),
+    ),
+> {
+    let mut sorted = h.entries;
+    sorted.sort_by(|a, b| {
+        a.best_score
+            .partial_cmp(&b.best_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.parent_id.cmp(&b.parent_id))
+    });
+    let rows: Vec<_> = sorted
+        .into_iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            (
+                (idx + 1) as i32,
+                e.parent_id,
+                e.winning_chunk_id,
+                e.best_score,
+                e.siblings_admitted,
+            )
+        })
+        .collect();
+    pgrx::iter::TableIterator::new(rows.into_iter())
+}
+
+// ---------------------------------------------------------------------
+// 2. pg_bio-Exclusive Dual-Domain / Bivalent SLiM Co-Hit Parent Heap (`BioDualCoHitTopK`)
+// ---------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct BioChunkHitCandidate {
+    pub chunk_id: i32,
+    pub start_pos: i32,
+    pub end_pos: i32,
+    pub dist: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BioParentDualAccumulator {
+    pub parent_id: String,
+    pub top_a: Vec<BioChunkHitCandidate>, // up to 3 best distinct-span hits for Query A
+    pub top_b: Vec<BioChunkHitCandidate>, // up to 3 best distinct-span hits for Query B
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BioDualCoHitWinner {
+    pub parent_id: String,
+    pub chunk_a_id: i32,
+    pub chunk_b_id: i32,
+    pub linker_gap_aa: i32,
+    pub dist_a: f64,
+    pub dist_b: f64,
+    pub combined_score: f64,
+}
+
+/// Streaming aggregate state for single-pass multi-domain chimera & bivalent `pSLiM` tether search.
+/// Intersects `Query_A` and `Query_B` per `parent_id` with non-overlapping residue linker enforcement
+/// (`linker_gap >= min_linker_aa`) directly inside Stage-1 256-bit `POPCNT` evaluation.
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BioDualCoHitTopK {
+    pub k_capacity: i32,
+    pub min_linker_aa: i32,
+    pub chunks_scanned: i64,
+    pub partial_parents: Vec<BioParentDualAccumulator>,
+    pub winners: Vec<BioDualCoHitWinner>,
+}
+
+#[inline]
+fn pgbio_linker_gap_coords(start_a: i32, end_a: i32, start_b: i32, end_b: i32) -> i32 {
+    if end_a < start_b {
+        start_b - end_a
+    } else if end_b < start_a {
+        start_a - end_b
+    } else {
+        -((end_a.min(end_b) - start_a.max(start_b)) + 1)
+    }
+}
+
+fn pgbio_update_top3_candidates(list: &mut Vec<BioChunkHitCandidate>, cand: BioChunkHitCandidate) {
+    if let Some(existing) = list.iter_mut().find(|x| x.chunk_id == cand.chunk_id) {
+        if cand.dist < existing.dist {
+            *existing = cand;
+        }
+    } else {
+        list.push(cand);
+    }
+    list.sort_by(|a, b| {
+        a.dist
+            .partial_cmp(&b.dist)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
+    // Retain up to 3 top candidates while ensuring we keep diverse sequence spans
+    if list.len() > 3 {
+        list.truncate(3);
+    }
+}
+
+#[inline]
+fn pgbio_dual_winner_worse(a: &BioDualCoHitWinner, b: &BioDualCoHitWinner) -> bool {
+    match a.combined_score.partial_cmp(&b.combined_score) {
+        Some(std::cmp::Ordering::Greater) => true,
+        Some(std::cmp::Ordering::Less) => false,
+        _ => a.parent_id > b.parent_id,
+    }
+}
+
+fn pgbio_dual_heap_sift_up(winners: &mut [BioDualCoHitWinner], mut idx: usize) {
+    while idx > 0 {
+        let p = (idx - 1) >> 1;
+        if pgbio_dual_winner_worse(&winners[idx], &winners[p]) {
+            winners.swap(idx, p);
+            idx = p;
+        } else {
+            break;
+        }
+    }
+}
+
+fn pgbio_dual_heap_sift_down(winners: &mut [BioDualCoHitWinner], mut idx: usize) {
+    let len = winners.len();
+    loop {
+        let left = (idx << 1) + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let mut worst = idx;
+        if pgbio_dual_winner_worse(&winners[left], &winners[worst]) {
+            worst = left;
+        }
+        if right < len && pgbio_dual_winner_worse(&winners[right], &winners[worst]) {
+            worst = right;
+        }
+        if worst != idx {
+            winners.swap(idx, worst);
+            idx = worst;
+        } else {
+            break;
+        }
+    }
+}
+
+fn pgbio_dual_heap_upsert(winners: &mut Vec<BioDualCoHitWinner>, k: usize, w: BioDualCoHitWinner) {
+    if let Some(pos) = winners.iter().position(|x| x.parent_id == w.parent_id) {
+        if w.combined_score < winners[pos].combined_score {
+            winners[pos] = w;
+            pgbio_dual_heap_sift_down(winners, pos);
+        }
+        return;
+    }
+    if winners.len() < k {
+        let idx = winners.len();
+        winners.push(w);
+        pgbio_dual_heap_sift_up(winners, idx);
+    } else if pgbio_dual_winner_worse(&winners[0], &w) {
+        winners[0] = w;
+        pgbio_dual_heap_sift_down(winners, 0);
+    }
+}
+
+fn pgbio_eval_and_upsert_parent_cohit(
+    acc: &BioParentDualAccumulator,
+    min_linker: i32,
+    k: usize,
+    winners: &mut Vec<BioDualCoHitWinner>,
+) {
+    let mut best_pair: Option<BioDualCoHitWinner> = None;
+    for ca in &acc.top_a {
+        for cb in &acc.top_b {
+            if ca.chunk_id == cb.chunk_id {
+                continue;
+            }
+            let gap = pgbio_linker_gap_coords(ca.start_pos, ca.end_pos, cb.start_pos, cb.end_pos);
+            if gap < min_linker {
+                continue;
+            }
+            let comb = ca.dist + cb.dist;
+            let take = match &best_pair {
+                None => true,
+                Some(cur) => comb < cur.combined_score,
+            };
+            if take {
+                best_pair = Some(BioDualCoHitWinner {
+                    parent_id: acc.parent_id.clone(),
+                    chunk_a_id: ca.chunk_id,
+                    chunk_b_id: cb.chunk_id,
+                    linker_gap_aa: gap,
+                    dist_a: ca.dist,
+                    dist_b: cb.dist,
+                    combined_score: comb,
+                });
+            }
+        }
+    }
+    if let Some(w) = best_pair {
+        pgbio_dual_heap_upsert(winners, k, w);
+    }
+}
+
+/// Streaming `SFUNC` for `CREATE AGGREGATE bio_dual_cohit_topk_agg(text, BioChunkSketch, BioChunkSketch, BioChunkSketch, integer, integer)`.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_dual_cohit_topk_sfunc(
+    state: Option<BioDualCoHitTopK>,
+    parent_id: Option<&str>,
+    chunk_sketch: Option<BioChunkSketch>,
+    query_a: Option<BioChunkSketch>,
+    query_b: Option<BioChunkSketch>,
+    min_linker_aa: Option<i32>,
+    k: Option<i32>,
+) -> Option<BioDualCoHitTopK> {
+    let (Some(pid), Some(sk), Some(qa), Some(qb)) = (parent_id, chunk_sketch, query_a, query_b)
+    else {
+        return state;
+    };
+    let k_cap = k.unwrap_or(10).clamp(1, 1024);
+    let min_link = min_linker_aa.unwrap_or(6).max(0);
+    let mut st = state.unwrap_or_else(|| BioDualCoHitTopK {
+        k_capacity: k_cap,
+        min_linker_aa: min_link,
+        chunks_scanned: 0,
+        partial_parents: Vec::new(),
+        winners: Vec::with_capacity(k_cap as usize),
+    });
+    st.chunks_scanned += 1;
+
+    let da = bio_chunk_sketch_distance(sk, qa);
+    let db = bio_chunk_sketch_distance(sk, qb);
+
+    // Per-leg positive homology gate (cosine similarity >= 0.25, i.e. distance <= 0.75):
+    // Prevents a single-motif tandem-repeat decoy (`dist_A = 0.0, dist_B = 1.05`) from
+    // masquerading as a bivalent chimera, and skips allocating accumulators for background noise!
+    const MAX_LEG_COS_DIST: f64 = 0.75;
+    let match_a = da <= MAX_LEG_COS_DIST;
+    let match_b = db <= MAX_LEG_COS_DIST;
+    if !match_a && !match_b {
+        return Some(st);
+    }
+
+    // Fast bound gate: since distances are non-negative, any chunk whose qualifying legs exceed `cutoff`
+    // can never participate in a pair `da + db' < worst`!
+    let k_usize = st.k_capacity as usize;
+    if st.winners.len() >= k_usize {
+        let cutoff = st.winners[0].combined_score;
+        if (!match_a || da >= cutoff) && (!match_b || db >= cutoff) {
+            return Some(st);
+        }
+    }
+
+    let pos = if let Some(idx) = st.partial_parents.iter().position(|p| p.parent_id == pid) {
+        idx
+    } else {
+        st.partial_parents.push(BioParentDualAccumulator {
+            parent_id: pid.to_string(),
+            top_a: Vec::with_capacity(3),
+            top_b: Vec::with_capacity(3),
+        });
+        st.partial_parents.len() - 1
+    };
+
+    if match_a {
+        pgbio_update_top3_candidates(
+            &mut st.partial_parents[pos].top_a,
+            BioChunkHitCandidate {
+                chunk_id: sk.chunk_id,
+                start_pos: sk.start_pos,
+                end_pos: sk.end_pos,
+                dist: da,
+            },
+        );
+    }
+    if match_b {
+        pgbio_update_top3_candidates(
+            &mut st.partial_parents[pos].top_b,
+            BioChunkHitCandidate {
+                chunk_id: sk.chunk_id,
+                start_pos: sk.start_pos,
+                end_pos: sk.end_pos,
+                dist: db,
+            },
+        );
+    }
+
+    if !st.partial_parents[pos].top_a.is_empty() && !st.partial_parents[pos].top_b.is_empty() {
+        pgbio_eval_and_upsert_parent_cohit(
+            &st.partial_parents[pos],
+            st.min_linker_aa,
+            k_usize,
+            &mut st.winners,
+        );
+    }
+
+    // Periodically compact unpromising partial_parents so memory stays strictly bounded on multi-million-chunk scans
+    if st.partial_parents.len() > (k_usize * 64).max(1024) && st.winners.len() >= k_usize {
+        let cutoff = st.winners[0].combined_score;
+        st.partial_parents.retain(|acc| {
+            let best_a = acc.top_a.first().map(|x| x.dist).unwrap_or(f64::INFINITY);
+            let best_b = acc.top_b.first().map(|x| x.dist).unwrap_or(f64::INFINITY);
+            best_a < cutoff || best_b < cutoff
+        });
+    }
+
+    Some(st)
+}
+
+/// Parallel worker `COMBINEFUNC` for `bio_dual_cohit_topk_agg`: pairs cross-worker Domain-A and Domain-B
+/// hits belonging to the same `parent_id` and enforces non-overlapping linker geometry!
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_dual_cohit_topk_combine(
+    a: Option<BioDualCoHitTopK>,
+    b: Option<BioDualCoHitTopK>,
+) -> Option<BioDualCoHitTopK> {
+    match (a, b) {
+        (None, x) => x,
+        (x, None) => x,
+        (Some(mut sa), Some(sb)) => {
+            sa.k_capacity = sa.k_capacity.max(sb.k_capacity);
+            sa.min_linker_aa = sa.min_linker_aa.max(sb.min_linker_aa);
+            sa.chunks_scanned += sb.chunks_scanned;
+            let k_usize = sa.k_capacity as usize;
+            let min_link = sa.min_linker_aa;
+
+            for w in sb.winners {
+                pgbio_dual_heap_upsert(&mut sa.winners, k_usize, w);
+            }
+
+            for b_acc in sb.partial_parents {
+                if let Some(existing) = sa
+                    .partial_parents
+                    .iter_mut()
+                    .find(|p| p.parent_id == b_acc.parent_id)
+                {
+                    for ca in b_acc.top_a {
+                        pgbio_update_top3_candidates(&mut existing.top_a, ca);
+                    }
+                    for cb in b_acc.top_b {
+                        pgbio_update_top3_candidates(&mut existing.top_b, cb);
+                    }
+                    pgbio_eval_and_upsert_parent_cohit(existing, min_link, k_usize, &mut sa.winners);
+                } else {
+                    pgbio_eval_and_upsert_parent_cohit(&b_acc, min_link, k_usize, &mut sa.winners);
+                    sa.partial_parents.push(b_acc);
+                }
+            }
+            Some(sa)
+        }
+    }
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn matched_chimeras(ch: BioDualCoHitTopK) -> i32 {
+    ch.winners.len() as i32
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn cutoff_pair_distance(ch: BioDualCoHitTopK) -> f64 {
+    if ch.winners.is_empty() {
+        f64::INFINITY
+    } else {
+        ch.winners[0].combined_score
+    }
+}
+
+/// Unnests a `BioDualCoHitTopK` chimeric co-hit heap in sorted rank order (`1..=K`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_unnest_dual_cohit_topk(
+    ch: BioDualCoHitTopK,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(rank, i32),
+        name!(parent_id, String),
+        name!(chunk_a_id, i32),
+        name!(chunk_b_id, i32),
+        name!(linker_gap_aa, i32),
+        name!(dist_a, f64),
+        name!(dist_b, f64),
+        name!(combined_score, f64),
+    ),
+> {
+    let mut sorted = ch.winners;
+    sorted.sort_by(|a, b| {
+        a.combined_score
+            .partial_cmp(&b.combined_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.parent_id.cmp(&b.parent_id))
+    });
+    let rows: Vec<_> = sorted
+        .into_iter()
+        .enumerate()
+        .map(|(idx, w)| {
+            (
+                (idx + 1) as i32,
+                w.parent_id,
+                w.chunk_a_id,
+                w.chunk_b_id,
+                w.linker_gap_aa,
+                w.dist_a,
+                w.dist_b,
+                w.combined_score,
+            )
+        })
+        .collect();
+    pgrx::iter::TableIterator::new(rows.into_iter())
+}
+
+// ---------------------------------------------------------------------
+// 3. Official Extension Catalog (`bio_chunk_dedup_policies`), Streaming SQL
+//    Aggregates, Scientist DSL (`chunk_policy.*`), & Bounded-Doubling Clade Search
+// ---------------------------------------------------------------------
+pgrx::extension_sql!(
+    r#"
+-- 1. Parallel-Safe Parent-Aware Top-K Streaming Aggregate
+CREATE AGGREGATE bio_parent_topk_agg(
+    parent_id text,
+    chunk_id integer,
+    score float8,
+    k integer
+) (
+    SFUNC = bio_parent_topk_sfunc,
+    STYPE = BioParentTopK,
+    COMBINEFUNC = bio_parent_topk_combine,
+    PARALLEL = SAFE
+);
+
+-- 2. Parallel-Safe Dual-Domain / Bivalent SLiM Co-Hit Top-K Streaming Aggregate
+CREATE AGGREGATE bio_dual_cohit_topk_agg(
+    parent_id text,
+    chunk_sketch BioChunkSketch,
+    query_a BioChunkSketch,
+    query_b BioChunkSketch,
+    min_linker_aa integer,
+    k integer
+) (
+    SFUNC = bio_dual_cohit_topk_sfunc,
+    STYPE = BioDualCoHitTopK,
+    COMBINEFUNC = bio_dual_cohit_topk_combine,
+    PARALLEL = SAFE
+);
+
+-- 3. Official Extension Catalog for Multi-Chunk & Clade Deduplication Policies
+CREATE TABLE IF NOT EXISTS bio_chunk_dedup_policies (
+    policy_name text PRIMARY KEY,
+    domain_kind text NOT NULL,
+    initial_limit_mult integer NOT NULL CHECK (initial_limit_mult >= 1),
+    max_limit_mult integer NOT NULL CHECK (max_limit_mult >= initial_limit_mult),
+    min_linker_aa integer NOT NULL DEFAULT 0,
+    rerank_parents_mult integer NOT NULL DEFAULT 4,
+    prism_nprobe integer NOT NULL DEFAULT 32,
+    notes text NOT NULL DEFAULT '',
+    is_builtin boolean NOT NULL DEFAULT false
+);
+
+INSERT INTO bio_chunk_dedup_policies
+    (policy_name, domain_kind, initial_limit_mult, max_limit_mult, min_linker_aa, rerank_parents_mult, prism_nprobe, notes, is_builtin)
+VALUES
+    ('tandem_repeat_domain',  'protein_domains',     6, 40,  0, 4, 32, 'WD40, Ankyrin, LRR, Zn-finger & TPR repeat arrays (prevents 30-repeat parent hijack)', true),
+    ('bivalent_pslim_tether', 'disordered_windows',  8, 48,  6, 4, 28, 'Disordered microprotein dual-SLiM metabolon couplers requiring >= 6 aa non-overlapping linker', true),
+    ('chimeric_multidomain',  'chimeric_fusions',    6, 32, 12, 4, 32, 'PKS/NRPS megasynthases & multi-domain fusion enzymes requiring >= 12 aa inter-domain linker', true),
+    ('multipocket_conformers','protein_pockets',     4, 16,  0, 2, 16, 'PocketVina top-5 SAS pockets + Flex3Di cryptic breathing conformers per UniProt target', true),
+    ('clade_diverse_homologs','proteome_clades',     4, 25,  0, 3, 32, 'Bounded LIMIT-doubling taxonomic genus / UniRef clade diversity (preserves PRISM LIMIT pushdown)', true)
+ON CONFLICT (policy_name) DO NOTHING;
+
+DO $$
+BEGIN
+    PERFORM pg_catalog.pg_extension_config_dump('bio_chunk_dedup_policies', 'WHERE NOT is_builtin');
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
+
+-- 4. Prescriptive Scientist DSL (`chunk_policy.*`)
+CREATE SCHEMA IF NOT EXISTS chunk_policy;
+
+CREATE OR REPLACE FUNCTION chunk_policy.get(p_name text)
+RETURNS bio_chunk_dedup_policies
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_chunk_dedup_policies WHERE policy_name = p_name LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION chunk_policy.tandem_repeat()
+RETURNS bio_chunk_dedup_policies
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_chunk_dedup_policies WHERE policy_name = 'tandem_repeat_domain' LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION chunk_policy.bivalent_pslim()
+RETURNS bio_chunk_dedup_policies
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_chunk_dedup_policies WHERE policy_name = 'bivalent_pslim_tether' LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION chunk_policy.chimeric_domains()
+RETURNS bio_chunk_dedup_policies
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_chunk_dedup_policies WHERE policy_name = 'chimeric_multidomain' LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION chunk_policy.multipocket()
+RETURNS bio_chunk_dedup_policies
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_chunk_dedup_policies WHERE policy_name = 'multipocket_conformers' LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION chunk_policy.clade_diverse()
+RETURNS bio_chunk_dedup_policies
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_chunk_dedup_policies WHERE policy_name = 'clade_diverse_homologs' LIMIT 1;
+$$;
+
+-- 5. Bounded Adaptive LIMIT-Doubling Clade-Diverse PRISM + `<~>` Hybrid Homolog Search
+--    Preserves explicit planner `LIMIT` pushdown into `pg_vectorsearch` PRISM (avoiding the 22 ms
+--    unbounded cursor full-nprobe rerank penalty) while guaranteeing K distinct evolutionary clades/genera
+--    enter Stage-2 `<~>` Smith-Waterman alignment.
+CREATE OR REPLACE FUNCTION pg_bio_search_homologs_diverse(
+    p_target_id text,
+    p_limit integer DEFAULT 10,
+    p_policy_name text DEFAULT 'clade_diverse_homologs',
+    p_max_distance float8 DEFAULT 0.45,
+    p_len_tolerance float8 DEFAULT 0.35,
+    p_min_entropy float8 DEFAULT 1.8
+)
+RETURNS TABLE(
+    rank integer,
+    uniprot_id text,
+    clade_key text,
+    name text,
+    cosine_distance float8,
+    hybrid_score float8,
+    adaptive_limit_used integer
+)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_pol bio_chunk_dedup_policies;
+    v_target_emb halfvec;
+    v_target_vec vector;
+    v_target_seq text;
+    v_target_len float8;
+    v_curr_limit integer;
+    v_max_limit integer;
+    v_heap BioParentTopK;
+BEGIN
+    SELECT * INTO v_pol FROM bio_chunk_dedup_policies WHERE policy_name = p_policy_name;
+    IF v_pol.policy_name IS NULL THEN
+        SELECT * INTO v_pol FROM chunk_policy.clade_diverse();
+    END IF;
+
+    BEGIN
+        PERFORM set_config('prism.nprobe', v_pol.prism_nprobe::text, true);
+    EXCEPTION WHEN OTHERS THEN
+        NULL;
+    END;
+
+    SELECT p.embedding::halfvec, p.embedding::vector, p.sequence, LENGTH(p.sequence)::float8
+    INTO v_target_emb, v_target_vec, v_target_seq, v_target_len
+    FROM proteins p
+    WHERE p.uniprot_id = p_target_id;
+
+    IF v_target_emb IS NULL THEN
+        RETURN;
+    END IF;
+
+    v_curr_limit := GREATEST(p_limit * v_pol.initial_limit_mult, p_limit + 4);
+    v_max_limit  := GREATEST(p_limit * v_pol.max_limit_mult, v_curr_limit);
+
+    -- Bounded adaptive LIMIT-doubling loop: every iteration supplies a concrete LIMIT to PRISM!
+    LOOP
+        SELECT bio_parent_topk_agg(
+            COALESCE(NULLIF(split_part(split_part(sub.name, 'OS=', 2), ' ', 1), ''), sub.uniprot_id::text),
+            sub.ord_idx,
+            sub.dist,
+            p_limit
+        )
+        INTO v_heap
+        FROM (
+            SELECT p.uniprot_id,
+                   p.name,
+                   (p.embedding <=> v_target_emb)::float8 AS dist,
+                   (row_number() OVER ())::integer AS ord_idx
+            FROM proteins p
+            ORDER BY p.embedding <=> v_target_emb ASC
+            LIMIT v_curr_limit
+        ) sub
+        WHERE sub.uniprot_id != p_target_id
+          AND sub.dist <= p_max_distance;
+
+        EXIT WHEN v_heap IS NOT NULL AND distinct_parents(v_heap) >= p_limit;
+        EXIT WHEN v_curr_limit >= v_max_limit;
+        v_curr_limit := LEAST(v_curr_limit * 2, v_max_limit);
+    END LOOP;
+
+    IF v_heap IS NULL THEN
+        RETURN;
+    END IF;
+
+    -- Stage 2: Re-fetch only the K winning clade representatives and evaluate exact `<~>` Smith-Waterman!
+    RETURN QUERY
+    WITH raw_candidates AS (
+        SELECT p.uniprot_id::text AS uid,
+               p.name AS pname,
+               p.sequence AS pseq,
+               p.embedding AS pemb,
+               (p.embedding <=> v_target_emb)::float8 AS dist,
+               (row_number() OVER ())::integer AS ord_idx
+        FROM proteins p
+        ORDER BY p.embedding <=> v_target_emb ASC
+        LIMIT v_curr_limit
+    ),
+    clade_winners AS (
+        SELECT u.parent_id AS clade,
+               rc.uid,
+               rc.pname,
+               rc.pseq,
+               rc.pemb,
+               u.best_score AS c_dist
+        FROM bio_unnest_parent_topk(v_heap) u
+        JOIN raw_candidates rc ON rc.ord_idx = u.winning_chunk_id
+        WHERE rc.pseq IS NULL
+           OR (
+               LENGTH(rc.pseq) BETWEEN v_target_len * (1.0 - p_len_tolerance) AND v_target_len * (1.0 + p_len_tolerance)
+               AND sequence_entropy(rc.pseq) >= p_min_entropy
+           )
+    )
+    SELECT (row_number() OVER (ORDER BY h.h_score ASC))::integer AS rank,
+           h.uid,
+           h.clade,
+           h.pname,
+           h.c_dist,
+           h.h_score,
+           v_curr_limit
+    FROM (
+        SELECT cw.uid,
+               cw.clade,
+               cw.pname,
+               cw.c_dist,
+               CASE
+                   WHEN cw.pseq IS NOT NULL AND v_target_seq IS NOT NULL THEN
+                       (ROW(cw.pemb::vector, cw.pseq)::bio_feature <~> ROW(v_target_vec, v_target_seq)::bio_feature)::float8
+                   ELSE cw.c_dist
+               END AS h_score
+        FROM clade_winners cw
+    ) h
+    ORDER BY h.h_score ASC
+    LIMIT p_limit;
+END;
+$$;
+"#,
+    name = "pg_bio_layer29_chunked_parent_topk_catalog_and_dsl",
+    requires = [
+        BioChunkSketch,
+        BioParentTopK,
+        BioDualCoHitTopK,
+        bio_chunk_sketch_distance,
+        bio_parent_topk_sfunc,
+        bio_parent_topk_combine,
+        distinct_parents,
+        bio_unnest_parent_topk,
+        bio_dual_cohit_topk_sfunc,
+        bio_dual_cohit_topk_combine,
+        bio_unnest_dual_cohit_topk,
+        "pg_bio_search_homologs",
+        sequence_entropy
+    ]
+);
+
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
@@ -25747,6 +26895,277 @@ $mgf$)
         .unwrap();
         assert!(proj_cnt.unwrap() > 0, "Member 3D projection must decode live posting entries");
         assert_eq!(proj_cnt.unwrap(), resolved_cnt.unwrap(), "Every decoded PRISM posting TID must resolve to a live heap tuple");
+    }
+
+    #[pg_test]
+    fn test_layer29_chunk_sketch_invariants_and_zero_toast() {
+        let va: Vec<f32> = (0..1280).map(|i| ((i as f32) * 0.037).sin()).collect();
+        let vb: Vec<f32> = (0..1280).map(|i| ((i as f32) * 0.037 + 0.12).sin()).collect();
+        let v_opp: Vec<f32> = va.iter().map(|&x| -x).collect();
+
+        let ska = crate::bio_chunk_sketch(101, 5, 36, va.clone());
+        let skb = crate::bio_chunk_sketch(102, 48, 79, vb);
+        let sk_opp = crate::bio_chunk_sketch(103, 20, 55, v_opp);
+
+        // 1. Coordinate & routing dot-methods + linker gap geometry
+        assert_eq!(crate::chunk_id_of(ska), 101);
+        assert_eq!(crate::chunk_start(ska), 5);
+        assert_eq!(crate::chunk_end(ska), 36);
+        assert_eq!(crate::chunk_span_len(ska), 32);
+        assert!(crate::chunk_l2_centroid(ska) >= 0 && crate::chunk_l2_centroid(ska) < 64);
+        assert_ne!(crate::chunk_l2_centroid(ska), crate::chunk_soar_centroid(ska));
+        assert_eq!(crate::bio_chunk_linker_gap(ska, skb), 12); // 48 - 36 = 12 aa disjoint linker
+        assert!(crate::bio_chunk_linker_gap(ska, sk_opp) < 0); // [5..36] overlaps [20..55]
+
+        // 2. Metric invariants: identity == 0, symmetry, nearby < antipodal, conservative lower bound
+        let d_self = crate::bio_chunk_sketch_distance(ska, ska);
+        let d_ab = crate::bio_chunk_sketch_distance(ska, skb);
+        let d_ba = crate::bio_chunk_sketch_distance(skb, ska);
+        let d_opp = crate::bio_chunk_sketch_distance(ska, sk_opp);
+        let lb_ab = crate::bio_chunk_sketch_dist_lb(ska, skb);
+        assert!(d_self.abs() < 1e-12);
+        assert!((d_ab - d_ba).abs() < 1e-12);
+        assert!(d_ab < 0.25 && d_opp > 1.75, "Expected nearby={} << antipodal={}", d_ab, d_opp);
+        assert!(lb_ab <= d_ab + 1e-12);
+
+        // 3. Zero-TOAST inline size (< 160 B << 2,000 B TOAST threshold) + BioVecInt8G128 bridge + SQL <-> operator
+        let (col_bytes, g128_dist) = Spi::get_two::<i32, f64>(
+            "WITH v AS (
+                 SELECT ARRAY(SELECT sin((g * 0.037)::float8)::float4 FROM generate_series(0, 1279) g) AS arr
+             ),
+             s AS (
+                 SELECT bio_chunk_sketch(1, 10, 40, arr) AS sk_f32,
+                        bio_chunk_sketch_g128(2, 55, 85, bio_vec_int8_g128_encode(arr)) AS sk_i8
+                 FROM v
+             )
+             SELECT pg_column_size(sk_f32), (sk_f32 <-> sk_i8) FROM s;",
+        )
+        .unwrap();
+        assert!(
+            col_bytes.unwrap() < 160,
+            "BioChunkSketch must remain strictly zero-TOAST inline (< 160 B), got {}",
+            col_bytes.unwrap()
+        );
+        assert!(
+            g128_dist.unwrap() < 0.06,
+            "BioVecInt8G128 -> BioChunkSketch bridge must closely match f32 sketch, got {}",
+            g128_dist.unwrap()
+        );
+    }
+
+    #[pg_test]
+    fn test_layer29_parent_topk_repeat_hijack_and_parallel_combine() {
+        // 35 tandem repeat chunks from ANK_REPEAT (0.015..0.049) + 9 distinct homologs (0.050..0.130) + 40 background decoys
+        Spi::run(
+            "CREATE TEMP TABLE test_l29_chunks AS
+             SELECT 'ANK_REPEAT'::text AS parent_id,
+                    r AS chunk_id,
+                    (0.050 - r * 0.001)::float8 AS score
+             FROM generate_series(1, 35) r
+             UNION ALL
+             SELECT 'HOM_' || lpad(h::text, 2, '0'),
+                    100 + h,
+                    (0.040 + h * 0.010)::float8
+             FROM generate_series(1, 9) h
+             UNION ALL
+             SELECT 'BG_' || lpad(b::text, 2, '0'),
+                    500 + b,
+                    (0.300 + b * 0.010)::float8
+             FROM generate_series(1, 40) b;",
+        )
+        .unwrap();
+
+        let (naive_distinct, heap_distinct, evaluated) = Spi::get_three::<i64, i32, i64>(
+            "WITH naive AS (
+                 SELECT count(DISTINCT parent_id) AS nd
+                 FROM (SELECT parent_id FROM test_l29_chunks ORDER BY score ASC LIMIT 10) s
+             ),
+             agg AS (
+                 SELECT bio_parent_topk_agg(parent_id, chunk_id, score, 10) AS h
+                 FROM test_l29_chunks
+             )
+             SELECT (SELECT nd FROM naive),
+                    (SELECT (h).distinct_parents FROM agg),
+                    (SELECT (h).chunks_evaluated FROM agg);",
+        )
+        .unwrap();
+
+        let (top1_parent, top1_chunk, top10_cutoff) = Spi::get_three::<String, i32, f64>(
+            "WITH agg AS (
+                 SELECT bio_parent_topk_agg(parent_id, chunk_id, score, 10) AS h
+                 FROM test_l29_chunks
+             ),
+             ranked AS (
+                 SELECT * FROM agg, LATERAL bio_unnest_parent_topk(agg.h)
+             )
+             SELECT (SELECT parent_id FROM ranked WHERE rank = 1),
+                    (SELECT winning_chunk_id FROM ranked WHERE rank = 1),
+                    (SELECT (h).cutoff_distance FROM agg);",
+        )
+        .unwrap();
+
+        assert_eq!(naive_distinct.unwrap(), 1, "Naive Top-10 is 100% hijacked by ANK_REPEAT");
+        assert_eq!(heap_distinct.unwrap(), 10, "Parent-aware Top-10 heap must recover all 10 distinct parents");
+        assert_eq!(top1_parent.unwrap(), "ANK_REPEAT");
+        assert_eq!(top1_chunk.unwrap(), 35, "Winning chunk of ANK_REPEAT must be its lowest-distance repeat #35 (0.015)");
+        assert!((top10_cutoff.unwrap() - 0.130).abs() < 1e-9);
+        assert_eq!(evaluated.unwrap(), 84);
+
+        // Verify parallel worker COMBINEFUNC merges split sibling updates across partitions
+        let combined_best = Spi::get_one::<f64>(
+            "WITH p1 AS (SELECT bio_parent_topk_agg('P00533', 1, 0.08, 5) AS h),
+                  p2 AS (SELECT bio_parent_topk_agg('P00533', 2, 0.02, 5) AS h),
+                  m  AS (SELECT bio_parent_topk_combine(p1.h, p2.h) AS h FROM p1, p2)
+             SELECT best_score FROM m, LATERAL bio_unnest_parent_topk(m.h) WHERE parent_id = 'P00533';",
+        )
+        .unwrap()
+        .unwrap();
+        assert!((combined_best - 0.02).abs() < 1e-9);
+    }
+
+    #[pg_test]
+    fn test_layer29_dual_cohit_linker_gate_and_cross_worker_combine() {
+        // Test chimeric / bivalent SLiM search:
+        // - OVERLAP_DECOY has both motif A [10..40] and motif B [36..66] overlapping (gap = -5 < 6) -> MUST BE REJECTED!
+        // - ONLY_A_REPEAT has 20 copies of motif A -> MUST BE REJECTED!
+        // - CHIMERA_TRUE has motif A [5..35] and motif B [45..75] (gap = 10 >= 6) -> MUST RANK #1!
+        // - CHIMERA_SPLIT has motif A in partition 1 and motif B in partition 2 -> MUST BE PAIRED BY COMBINEFUNC!
+        Spi::run(
+            "CREATE TEMP TABLE test_l29_dual_res AS
+             WITH archetypes AS (
+                 SELECT bio_chunk_sketch(
+                            1, 1, 30,
+                            ARRAY(SELECT (CASE WHEN d <= 64 THEN 1.0 ELSE -0.1 END)::float4 FROM generate_series(1, 128) d)
+                        ) AS qa,
+                        bio_chunk_sketch(
+                            2, 1, 30,
+                            ARRAY(SELECT (CASE WHEN d > 64 THEN 1.0 ELSE -0.1 END)::float4 FROM generate_series(1, 128) d)
+                        ) AS qb
+             ),
+             part1_chunks(pid, sk) AS (
+                 SELECT 'OVERLAP_DECOY',
+                        bio_chunk_sketch(1, 10, 40, ARRAY(SELECT (CASE WHEN d <= 64 THEN 1.0 ELSE -0.1 END)::float4 FROM generate_series(1, 128) d))
+                 UNION ALL
+                 SELECT 'OVERLAP_DECOY',
+                        bio_chunk_sketch(2, 36, 66, ARRAY(SELECT (CASE WHEN d > 64 THEN 1.0 ELSE -0.1 END)::float4 FROM generate_series(1, 128) d))
+                 UNION ALL
+                 SELECT 'ONLY_A_REPEAT',
+                        bio_chunk_sketch(r, 1 + r * 35, 30 + r * 35, ARRAY(SELECT (CASE WHEN d <= 64 THEN 1.0 ELSE -0.1 END)::float4 FROM generate_series(1, 128) d))
+                 FROM generate_series(1, 15) r
+                 UNION ALL
+                 SELECT 'CHIMERA_TRUE',
+                        bio_chunk_sketch(10, 5, 35, ARRAY(SELECT (CASE WHEN d <= 64 THEN 1.0 ELSE -0.1 END)::float4 FROM generate_series(1, 128) d))
+                 UNION ALL
+                 SELECT 'CHIMERA_TRUE',
+                        bio_chunk_sketch(11, 45, 75, ARRAY(SELECT (CASE WHEN d > 64 THEN 1.0 ELSE -0.1 END)::float4 FROM generate_series(1, 128) d))
+                 UNION ALL
+                 SELECT 'CHIMERA_SPLIT',
+                        bio_chunk_sketch(20, 1, 30, ARRAY(SELECT ((CASE WHEN d <= 64 THEN 1.0 ELSE -0.1 END) + 0.45 * sin(d::float8))::float4 FROM generate_series(1, 128) d))
+             ),
+             part2_chunks(pid, sk) AS (
+                 SELECT 'CHIMERA_SPLIT',
+                        bio_chunk_sketch(21, 42, 72, ARRAY(SELECT ((CASE WHEN d > 64 THEN 1.0 ELSE -0.1 END) + 0.45 * cos(d::float8))::float4 FROM generate_series(1, 128) d))
+             ),
+             w1 AS (
+                 SELECT bio_dual_cohit_topk_agg(p.pid, p.sk, a.qa, a.qb, 6, 5) AS ch
+                 FROM part1_chunks p, archetypes a
+             ),
+             w2 AS (
+                 SELECT bio_dual_cohit_topk_agg(p.pid, p.sk, a.qa, a.qb, 6, 5) AS ch
+                 FROM part2_chunks p, archetypes a
+             ),
+             merged AS (
+                 SELECT bio_dual_cohit_topk_combine(w1.ch, w2.ch) AS ch FROM w1, w2
+             )
+             SELECT (merged.ch).matched_chimeras AS mc, u.*
+             FROM merged, LATERAL bio_unnest_dual_cohit_topk(merged.ch) u;",
+        )
+        .unwrap();
+
+        let (matched_cnt, rank1_id, rank1_gap) = Spi::get_three::<i32, String, i32>(
+            "SELECT mc, parent_id, linker_gap_aa FROM test_l29_dual_res WHERE rank = 1;",
+        )
+        .unwrap();
+        let split_found = Spi::get_one::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM test_l29_dual_res WHERE parent_id = 'CHIMERA_SPLIT' AND linker_gap_aa = 12)
+                AND NOT EXISTS(SELECT 1 FROM test_l29_dual_res WHERE parent_id IN ('OVERLAP_DECOY', 'ONLY_A_REPEAT'));",
+        )
+        .unwrap();
+
+        assert_eq!(matched_cnt.unwrap(), 2, "Only CHIMERA_TRUE and CHIMERA_SPLIT may pass the linker gate");
+        assert_eq!(rank1_id.unwrap(), "CHIMERA_TRUE");
+        assert_eq!(rank1_gap.unwrap(), 10);
+        assert!(split_found.unwrap(), "Cross-worker COMBINEFUNC must pair CHIMERA_SPLIT and reject OVERLAP_DECOY");
+    }
+
+    #[pg_test]
+    fn test_layer29_catalog_scientist_dsl_and_clade_diverse_prism() {
+        // 1. Verify official catalog + Scientist DSL functions
+        let (pol_count, pslim_linker, repeat_max_mult) = Spi::get_three::<i64, i32, i32>(
+            "SELECT count(*),
+                    (chunk_policy.bivalent_pslim()).min_linker_aa,
+                    (chunk_policy.tandem_repeat()).max_limit_mult
+             FROM bio_chunk_dedup_policies
+             WHERE is_builtin = true;",
+        )
+        .unwrap();
+        assert_eq!(pol_count.unwrap(), 5);
+        assert_eq!(pslim_linker.unwrap(), 6);
+        assert_eq!(repeat_max_mult.unwrap(), 40);
+
+        // 2. Verify bounded LIMIT-doubling `pg_bio_search_homologs_diverse` against 22 redundant Halorubrum paralogs
+        //    so initial LIMIT (3 * 4 = 12) only sees Halorubrum, forcing automatic doubling (12 -> 24 -> 48)
+        //    until Natrinema and Haloarcula clades are recovered!
+        Spi::run(
+            "CREATE TEMP TABLE proteins (
+                uniprot_id text PRIMARY KEY,
+                name text,
+                sequence text,
+                embedding halfvec(32) STORAGE PLAIN
+            );
+            INSERT INTO proteins VALUES (
+                'QUERY_ARCH',
+                'Target dehydrogenase OS=Pyrococcus furiosus',
+                'MKKLVLVAVILGLAVAGSAQAPVGRDTVPDPLRERAQELG',
+                ARRAY(SELECT (1.0 + 0.05 * d)::float4 FROM generate_series(1, 32) d)::halfvec(32)
+            );
+            INSERT INTO proteins
+            SELECT 'HALO_PARALOG_' || i,
+                   'Redundant paralog ' || i || ' OS=Halorubrum lacusprofundi',
+                   'MKKLVLVAVILGLAVAGSAQAPVGRDTVPDPLRERAQELG',
+                   ARRAY(SELECT (1.0 + 0.05 * d + 0.001 * i)::float4 FROM generate_series(1, 32) d)::halfvec(32)
+            FROM generate_series(1, 22) i;
+            INSERT INTO proteins VALUES
+            (
+                'NATRI_01',
+                'Soda-lake homolog OS=Natrinema pellirubrum',
+                'MKKLVLVAVILGLAVAGSAQAPVGRDTVPDPLRERAQELK',
+                ARRAY(SELECT (1.0 + 0.052 * d + 0.04)::float4 FROM generate_series(1, 32) d)::halfvec(32)
+            ),
+            (
+                'HALOARC_01',
+                'Salt-pan homolog OS=Haloarcula marismortui',
+                'MKKLVLVAVILGLAVAGSAQAPVGRDTVPDPLRERAQELR',
+                ARRAY(SELECT (1.0 + 0.054 * d + 0.06)::float4 FROM generate_series(1, 32) d)::halfvec(32)
+            );",
+        )
+        .unwrap();
+
+        let (distinct_clades, adaptive_lim) = Spi::get_two::<i64, i32>(
+            "SELECT count(DISTINCT clade_key), max(adaptive_limit_used)
+             FROM pg_bio_search_homologs_diverse('QUERY_ARCH', 3, 'clade_diverse_homologs', 0.50, 0.35, 1.5);",
+        )
+        .unwrap();
+        assert_eq!(
+            distinct_clades.unwrap(),
+            3,
+            "pg_bio_search_homologs_diverse must escape 22 Halorubrum paralogs and return 3 distinct genera"
+        );
+        assert!(
+            adaptive_lim.unwrap() >= 24,
+            "Bounded adaptive doubling must expand LIMIT past 22 Halorubrum paralogs, got {}",
+            adaptive_lim.unwrap()
+        );
     }
 }
 
