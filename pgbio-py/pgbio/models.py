@@ -450,6 +450,33 @@ class BioDualCoHitResult:
 
 
 @dataclass
+class Bio3DnEncodingResult:
+    n_residues: int
+    seq_3dn: str
+    mean_entropy_3dn: float
+    mean_jaccard: float
+    sketch_3dn: str
+
+
+@dataclass
+class Bio3DnSimilarityResult:
+    shared_bits: int
+    cosine_64hot: float
+    tanimoto_64hot: float
+    hamming_dist: int
+    is_fold_match: bool
+
+
+@dataclass
+class BioDualAlphabetScoreResult:
+    sim_3di: float
+    sim_3dn: float
+    fused_score: float
+    alpha_agreement: float
+    is_twilight_homolog: bool
+
+
+@dataclass
 class BioDiverseHomologHit:
     rank: int
     uniprot_id: str

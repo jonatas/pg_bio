@@ -19,7 +19,7 @@ Before writing any Rust code, design the SQL surface so it feels native to Postg
 
 ## Phase 2: Unit & Regression Testing
 1. For every new Postgres type or `#[pg_extern]` function, you MUST write a corresponding unit test inside the `#[cfg(any(test, feature = "pg_test"))]` schema block.
-2. Ensure you run the tests via `cargo pgrx test pg18` to verify SQL mappings and Rust logic.
+2. Ensure you run the tests via `cargo pgrx test pg19` to verify SQL mappings and Rust logic.
 3. Check for regressions. If modifying existing embeddings or spatial logic, verify it does not break the downstream pipelines (e.g., Teaflon).
 
 ## Phase 3: Performance Benchmarking
@@ -40,4 +40,4 @@ Before writing any Rust code, design the SQL surface so it feels native to Postg
 ---
 ### Strict Rules to Remember
 * **NEVER** use bash redirection (`cat << EOF > file`) to create or modify files. Use your native IDE tools (`write_to_file`, `replace_file_content`).
-* Always verify that the database builds cleanly (`cargo pgrx run pg18`) before declaring the implementation complete.
+* Always verify that the database builds cleanly (`cargo pgrx run pg19`) before declaring the implementation complete.

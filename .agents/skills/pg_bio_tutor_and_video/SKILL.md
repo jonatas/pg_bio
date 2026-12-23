@@ -73,7 +73,7 @@ After running `stage_feature_video.py`, refine the generated files using `edit_f
      * *Act IV (2:45–4:00): Live SQL Execution & Query Plan* (`psql` terminal progress & benchmark)
      * *Act V (4:00–5:00): 3D Structural Proof & Takeaway for Engineers*
 2. **`live_demo.sql` (Interactive `psql` Split-Screen Script):**
-   * Pre-formatted with `\pset linestyle unicode`, `\timing on`, step-by-step `\echo` banners, progressive SQL queries (from simple scalar call $\rightarrow$ `LATERAL` pipeline $\rightarrow$ `EXPLAIN (ANALYZE, BUFFERS)`), ready to run inside `cargo pgrx run pg18`.
+   * Pre-formatted with `\pset linestyle unicode`, `\timing on`, step-by-step `\echo` banners, progressive SQL queries (from simple scalar call $\rightarrow$ `LATERAL` pipeline $\rightarrow$ `EXPLAIN (ANALYZE, BUFFERS)`), ready to run inside `cargo pgrx run pg19`.
 3. **`studio_deck.html` & Series `index.html` (Interactive Browser Studio Deck with Voiced Hovering Video):**
    * Zero-build dark-mode HTML exploring pages featuring:
      * **🔊 Voiced Hovering Video Companion (`#hover-video-widget`):** A draggable, resizable, minimizable, and dockable Picture-in-Picture video player that floats in the corner while the user scrolls through the HTML, rotates 3D molecules, or inspects SQL. Includes `Act I`–`Act V` chapter buttons that jump the video timestamp and automatically trigger the corresponding 3Dmol.js molecular highlight.

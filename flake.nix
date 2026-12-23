@@ -1,5 +1,5 @@
 {
-  description = "pg_bio: bioinformatics primitives for PostgreSQL 18, as a nix flake";
+  description = "pg_bio: bioinformatics primitives for PostgreSQL 19, as a nix flake";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
@@ -21,19 +21,19 @@
         };
     in
     {
-      # Both build in postgresql_18's own scope, which supplies postgresql,
+      # Both build in postgresql_19's own scope, which supplies postgresql,
       # its stdenv (clang on Linux, which pg_vectorsearch's meson requires)
       # and postgresqlBuildExtension. The PostgreSQL major is chosen here
       # only.
       overlays.default =
         final: _prev:
         let
-          pg = final.postgresql_18;
+          pg = final.postgresql_19;
         in
         {
           pg_vectorsearch = pg.pkgs.callPackage ./nix/pg-vectorsearch.nix { };
           pg_bio = pg.pkgs.callPackage ./nix/pg-bio.nix { };
-          # PostgreSQL 18 with everything pg_bio.control requires.
+          # PostgreSQL 19 with everything pg_bio.control requires.
           postgresql-pg_bio = pg.withPackages (p: [
             p.pgvector
             final.pg_vectorsearch

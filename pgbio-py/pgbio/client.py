@@ -32,6 +32,9 @@ from .models import (
     BioMsmsDereplicationResult,
     BioParentTopKHit,
     BioDualCoHitResult,
+    Bio3DnEncodingResult,
+    Bio3DnSimilarityResult,
+    BioDualAlphabetScoreResult,
     BioDiverseHomologHit,
 )
 
@@ -1984,5 +1987,89 @@ class PgBioClient:
                     )
                     for r in cur.fetchall()
                 ]
+
+    def simd_i8_backend(self) -> str:
+        """Reports the active runtime SIMD integer dot-product backend for `BioVecInt8G128`."""
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT bio_simd_i8_backend();")
+                return str(cur.fetchone()[0])
+
+    def encode_3dn_coords(
+        self,
+        res_idx: List[int],
+        xs: List[float],
+        ys: List[float],
+        zs: List[float],
+        ss_states: List[int],
+        cutoff_a: float = 15.0,
+        min_seq_sep: int = 5,
+    ) -> Bio3DnEncodingResult:
+        """Encodes Cα coordinates and SS states (`0=Coil, 1=Helix, 2=Sheet, 3=Turn`) into the `3Dn` alphabet."""
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT n_residues, seq_3dn, mean_entropy_3dn, mean_jaccard, sketch_3dn::text
+                    FROM bio_3dn_encode_coords(%s::int4[], %s::real[], %s::real[], %s::real[], %s::int2[], %s::real, %s::int4);
+                    """,
+                    (res_idx, xs, ys, zs, ss_states, cutoff_a, min_seq_sep),
+                )
+                r = cur.fetchone()
+                return Bio3DnEncodingResult(
+                    n_residues=int(r[0]),
+                    seq_3dn=str(r[1]),
+                    mean_entropy_3dn=float(r[2]),
+                    mean_jaccard=float(r[3]),
+                    sketch_3dn=str(r[4]),
+                )
+
+    def compare_3dn_sketches(self, sketch_a: str, sketch_b: str) -> Bio3DnSimilarityResult:
+        """Computes 128-bit 64-hot POPCNT similarity between two `Bio3DnSketch` values."""
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT shared_bits, cosine_64hot, tanimoto_64hot, hamming_dist, is_fold_match
+                    FROM alpha3dn.compare(%s::Bio3DnSketch, %s::Bio3DnSketch);
+                    """,
+                    (sketch_a, sketch_b),
+                )
+                r = cur.fetchone()
+                return Bio3DnSimilarityResult(
+                    shared_bits=int(r[0]),
+                    cosine_64hot=float(r[1]),
+                    tanimoto_64hot=float(r[2]),
+                    hamming_dist=int(r[3]),
+                    is_fold_match=bool(r[4]),
+                )
+
+    def dual_alphabet_score(
+        self,
+        s3di_a: bytes,
+        s3dn_a: str,
+        s3di_b: bytes,
+        s3dn_b: str,
+        w_3di: float = 0.55,
+        w_3dn: float = 0.45,
+    ) -> BioDualAlphabetScoreResult:
+        """Fuses Layer 23 `3Di` (`PGFP` or 16B sketch) with orthogonal Layer 30 `3Dn` (`Bio3DnSketch`)."""
+        with self._get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT sim_3di, sim_3dn, fused_score, alpha_agreement, is_twilight_homolog
+                    FROM bio_dual_alphabet_score(%s, %s::Bio3DnSketch, %s, %s::Bio3DnSketch, %s::real, %s::real);
+                    """,
+                    (s3di_a, s3dn_a, s3di_b, s3dn_b, w_3di, w_3dn),
+                )
+                r = cur.fetchone()
+                return BioDualAlphabetScoreResult(
+                    sim_3di=float(r[0]),
+                    sim_3dn=float(r[1]),
+                    fused_score=float(r[2]),
+                    alpha_agreement=float(r[3]),
+                    is_twilight_homolog=bool(r[4]),
+                )
 
 

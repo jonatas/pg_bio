@@ -44,7 +44,7 @@
     export BINDGEN_EXTRA_CLANG_ARGS
   '';
 
-  # `cargo pgrx test pg18` needs a running server inside the build; the
+  # `cargo pgrx test pg19` needs a running server inside the build; the
   # flake's pg-bio-load check loads the extension instead.
   doCheck = false;
 
