@@ -1,0 +1,47 @@
+{
+  "layer": "Layer 30: Zero-Dequant ARMv8.2 SDOT EnzRef + 3Dn 15 \u00c5 Interpretable Structural Alphabet (btaf458)",
+  "environment": {
+    "postgres_version": "19.0",
+    "simd_i8_backend": "aarch64_neon_sdot"
+  },
+  "enzref_1280d_g128_zero_dequant": {
+    "triplets_evaluated": 50000,
+    "inline_g128_bytes": 124,
+    "max_antisymmetry_error": 1.1920929e-07,
+    "sum_g128": 19403.535,
+    "sum_f32_decode": 19403.537,
+    "pg_sdot_g128_ms": 32.46,
+    "pg_sdot_rows_per_sec": 1540381.1,
+    "pg_f32_decode_ms": 4211.145,
+    "python_numpy_extrapolated_ms": 279.233,
+    "speedup_vs_f32_decode": 129.74,
+    "speedup_vs_python": 8.6
+  },
+  "bio_chunk_sketch_g128_zero_alloc": {
+    "sketches_encoded": 20000,
+    "zero_alloc_ms": 139.276,
+    "decode_alloc_ms": 724.266,
+    "speedup": 5.2
+  },
+  "alphabet_3dn_15a_btaf458": {
+    "proteins": 25,
+    "residues_per_protein": 120,
+    "total_residues": 3000,
+    "pg_bio_3dn_ms": 74.891,
+    "pg_bio_residues_per_sec": 40058.3,
+    "python_blur_only_ms": 1826.657,
+    "speedup_vs_python_blur_only": 24.39,
+    "inline_sketch_bytes": 135.4,
+    "mean_entropy_3dn": 0.3495,
+    "mean_jaccard": 0.1038,
+    "popcnt_comparisons": 200000,
+    "popcnt_matches_le_0_6": 200000,
+    "popcnt_ms": 5.794,
+    "popcnt_comps_per_sec": 34517472.5,
+    "catalog_rows": {
+      "params": 2,
+      "landmarks": 20,
+      "substitution_matrix": 400
+    }
+  }
+}

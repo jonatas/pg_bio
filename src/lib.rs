@@ -9985,37 +9985,63 @@ pub fn bio_vec_int8_g128_byte_size(_qvec: PgVarlena<BioVecInt8G128>) -> i32 {
 }
 
 /// Hardware SIMD 128-channel `i8` -> `i32` accumulating group kernel returning `(dot_ab, norm_a_sq, norm_b_sq)`.
+/// Uses ARMv8.2 `SDOT` (`vdotq_s32`) via runtime feature detection on `aarch64`, with NEON `vmull_s8`
+/// and `x86_64` AVX2 `_mm256_madd_epi16` fallbacks.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn pgbio_simd_i8_group128_dot_norms_sdot(a: &[i8], b: &[i8]) -> (i32, i32, i32) {
+    use std::arch::aarch64::*;
+    let mut acc_ab = vdupq_n_s32(0);
+    let mut acc_aa = vdupq_n_s32(0);
+    let mut acc_bb = vdupq_n_s32(0);
+    let mut i = 0usize;
+    while i + 16 <= 128 {
+        let va = vld1q_s8(a.as_ptr().add(i));
+        let vb = vld1q_s8(b.as_ptr().add(i));
+        acc_ab = vdotq_s32(acc_ab, va, vb);
+        acc_aa = vdotq_s32(acc_aa, va, va);
+        acc_bb = vdotq_s32(acc_bb, vb, vb);
+        i += 16;
+    }
+    (vaddvq_s32(acc_ab), vaddvq_s32(acc_aa), vaddvq_s32(acc_bb))
+}
+
 #[inline]
 pub fn pgbio_simd_i8_group128_dot_norms(a: &[i8], b: &[i8]) -> (i32, i32, i32) {
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let mut acc_ab = vdupq_n_s32(0);
-        let mut acc_aa = vdupq_n_s32(0);
-        let mut acc_bb = vdupq_n_s32(0);
-        let mut i = 0usize;
-        while i + 16 <= 128 {
-            let va = vld1q_s8(a.as_ptr().add(i));
-            let vb = vld1q_s8(b.as_ptr().add(i));
-
-            let ab_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
-            let ab_hi = vmull_high_s8(va, vb);
-            acc_ab = vpadalq_s16(acc_ab, ab_lo);
-            acc_ab = vpadalq_s16(acc_ab, ab_hi);
-
-            let aa_lo = vmull_s8(vget_low_s8(va), vget_low_s8(va));
-            let aa_hi = vmull_high_s8(va, va);
-            acc_aa = vpadalq_s16(acc_aa, aa_lo);
-            acc_aa = vpadalq_s16(acc_aa, aa_hi);
-
-            let bb_lo = vmull_s8(vget_low_s8(vb), vget_low_s8(vb));
-            let bb_hi = vmull_high_s8(vb, vb);
-            acc_bb = vpadalq_s16(acc_bb, bb_lo);
-            acc_bb = vpadalq_s16(acc_bb, bb_hi);
-
-            i += 16;
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { pgbio_simd_i8_group128_dot_norms_sdot(a, b) };
         }
-        return (vaddvq_s32(acc_ab), vaddvq_s32(acc_aa), vaddvq_s32(acc_bb));
+        unsafe {
+            use std::arch::aarch64::*;
+            let mut acc_ab = vdupq_n_s32(0);
+            let mut acc_aa = vdupq_n_s32(0);
+            let mut acc_bb = vdupq_n_s32(0);
+            let mut i = 0usize;
+            while i + 16 <= 128 {
+                let va = vld1q_s8(a.as_ptr().add(i));
+                let vb = vld1q_s8(b.as_ptr().add(i));
+
+                let ab_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+                let ab_hi = vmull_high_s8(va, vb);
+                acc_ab = vpadalq_s16(acc_ab, ab_lo);
+                acc_ab = vpadalq_s16(acc_ab, ab_hi);
+
+                let aa_lo = vmull_s8(vget_low_s8(va), vget_low_s8(va));
+                let aa_hi = vmull_high_s8(va, va);
+                acc_aa = vpadalq_s16(acc_aa, aa_lo);
+                acc_aa = vpadalq_s16(acc_aa, aa_hi);
+
+                let bb_lo = vmull_s8(vget_low_s8(vb), vget_low_s8(vb));
+                let bb_hi = vmull_high_s8(vb, vb);
+                acc_bb = vpadalq_s16(acc_bb, bb_lo);
+                acc_bb = vpadalq_s16(acc_bb, bb_hi);
+
+                i += 16;
+            }
+            return (vaddvq_s32(acc_ab), vaddvq_s32(acc_aa), vaddvq_s32(acc_bb));
+        }
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -11262,40 +11288,228 @@ pub fn pgbio_simd_enzref_contrast(
     (dot, n_react, n_cat)
 }
 
-/// Hardware SIMD `EnzRef` role-contrast kernel directly over 1280-D `BioVecInt8G128` inline varlenas
-/// (`aarch64` NEON + `x86_64` AVX2 + scalar fallback).
+/// Single-pass 128-channel `i8 -> i32` ARMv8.2 `SDOT` (`vdotq_s32`) triplet kernel returning
+/// `(e·e, r·r, p·p, e·r, e·p, r·p)`. Overflow-free: `128 * 127 * 127 = 2,064,512 << i32::MAX`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn pgbio_simd_i8_group128_triplet_dots_sdot(
+    e: &[i8],
+    r: &[i8],
+    p: &[i8],
+) -> (i32, i32, i32, i32, i32, i32) {
+    use std::arch::aarch64::*;
+    let mut acc_ee = vdupq_n_s32(0);
+    let mut acc_rr = vdupq_n_s32(0);
+    let mut acc_pp = vdupq_n_s32(0);
+    let mut acc_er = vdupq_n_s32(0);
+    let mut acc_ep = vdupq_n_s32(0);
+    let mut acc_rp = vdupq_n_s32(0);
+    let mut i = 0usize;
+    while i + 16 <= BIO_VEC_G128_GROUP_SIZE {
+        let ve = vld1q_s8(e.as_ptr().add(i));
+        let vr = vld1q_s8(r.as_ptr().add(i));
+        let vp = vld1q_s8(p.as_ptr().add(i));
+        acc_ee = vdotq_s32(acc_ee, ve, ve);
+        acc_rr = vdotq_s32(acc_rr, vr, vr);
+        acc_pp = vdotq_s32(acc_pp, vp, vp);
+        acc_er = vdotq_s32(acc_er, ve, vr);
+        acc_ep = vdotq_s32(acc_ep, ve, vp);
+        acc_rp = vdotq_s32(acc_rp, vr, vp);
+        i += 16;
+    }
+    (
+        vaddvq_s32(acc_ee),
+        vaddvq_s32(acc_rr),
+        vaddvq_s32(acc_pp),
+        vaddvq_s32(acc_er),
+        vaddvq_s32(acc_ep),
+        vaddvq_s32(acc_rp),
+    )
+}
+
+/// Single-pass 128-channel `i8 -> i32` triplet dot-product kernel returning
+/// `(e·e, r·r, p·p, e·r, e·p, r·p)` with zero `f32` dequantization arrays.
+#[inline]
+pub fn pgbio_simd_i8_group128_triplet_dots(
+    e: &[i8],
+    r: &[i8],
+    p: &[i8],
+) -> (i32, i32, i32, i32, i32, i32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { pgbio_simd_i8_group128_triplet_dots_sdot(e, r, p) };
+        }
+        unsafe {
+            use std::arch::aarch64::*;
+            let mut acc_ee = vdupq_n_s32(0);
+            let mut acc_rr = vdupq_n_s32(0);
+            let mut acc_pp = vdupq_n_s32(0);
+            let mut acc_er = vdupq_n_s32(0);
+            let mut acc_ep = vdupq_n_s32(0);
+            let mut acc_rp = vdupq_n_s32(0);
+            let mut i = 0usize;
+            while i + 16 <= BIO_VEC_G128_GROUP_SIZE {
+                let ve = vld1q_s8(e.as_ptr().add(i));
+                let vr = vld1q_s8(r.as_ptr().add(i));
+                let vp = vld1q_s8(p.as_ptr().add(i));
+
+                acc_ee = vpadalq_s16(acc_ee, vmull_s8(vget_low_s8(ve), vget_low_s8(ve)));
+                acc_ee = vpadalq_s16(acc_ee, vmull_high_s8(ve, ve));
+                acc_rr = vpadalq_s16(acc_rr, vmull_s8(vget_low_s8(vr), vget_low_s8(vr)));
+                acc_rr = vpadalq_s16(acc_rr, vmull_high_s8(vr, vr));
+                acc_pp = vpadalq_s16(acc_pp, vmull_s8(vget_low_s8(vp), vget_low_s8(vp)));
+                acc_pp = vpadalq_s16(acc_pp, vmull_high_s8(vp, vp));
+                acc_er = vpadalq_s16(acc_er, vmull_s8(vget_low_s8(ve), vget_low_s8(vr)));
+                acc_er = vpadalq_s16(acc_er, vmull_high_s8(ve, vr));
+                acc_ep = vpadalq_s16(acc_ep, vmull_s8(vget_low_s8(ve), vget_low_s8(vp)));
+                acc_ep = vpadalq_s16(acc_ep, vmull_high_s8(ve, vp));
+                acc_rp = vpadalq_s16(acc_rp, vmull_s8(vget_low_s8(vr), vget_low_s8(vp)));
+                acc_rp = vpadalq_s16(acc_rp, vmull_high_s8(vr, vp));
+                i += 16;
+            }
+            return (
+                vaddvq_s32(acc_ee),
+                vaddvq_s32(acc_rr),
+                vaddvq_s32(acc_pp),
+                vaddvq_s32(acc_er),
+                vaddvq_s32(acc_ep),
+                vaddvq_s32(acc_rp),
+            );
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            unsafe {
+                use std::arch::x86_64::*;
+                let mut acc_ee = _mm256_setzero_si256();
+                let mut acc_rr = _mm256_setzero_si256();
+                let mut acc_pp = _mm256_setzero_si256();
+                let mut acc_er = _mm256_setzero_si256();
+                let mut acc_ep = _mm256_setzero_si256();
+                let mut acc_rp = _mm256_setzero_si256();
+                let mut i = 0usize;
+                while i + 16 <= BIO_VEC_G128_GROUP_SIZE {
+                    let ve = _mm256_cvtepi8_epi16(_mm_loadu_si128(e.as_ptr().add(i) as *const __m128i));
+                    let vr = _mm256_cvtepi8_epi16(_mm_loadu_si128(r.as_ptr().add(i) as *const __m128i));
+                    let vp = _mm256_cvtepi8_epi16(_mm_loadu_si128(p.as_ptr().add(i) as *const __m128i));
+                    acc_ee = _mm256_add_epi32(acc_ee, _mm256_madd_epi16(ve, ve));
+                    acc_rr = _mm256_add_epi32(acc_rr, _mm256_madd_epi16(vr, vr));
+                    acc_pp = _mm256_add_epi32(acc_pp, _mm256_madd_epi16(vp, vp));
+                    acc_er = _mm256_add_epi32(acc_er, _mm256_madd_epi16(ve, vr));
+                    acc_ep = _mm256_add_epi32(acc_ep, _mm256_madd_epi16(ve, vp));
+                    acc_rp = _mm256_add_epi32(acc_rp, _mm256_madd_epi16(vr, vp));
+                    i += 16;
+                }
+                let hsum = |v: __m256i| -> i32 {
+                    let mut tmp = [0i32; 8];
+                    _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, v);
+                    tmp.iter().sum()
+                };
+                return (
+                    hsum(acc_ee),
+                    hsum(acc_rr),
+                    hsum(acc_pp),
+                    hsum(acc_er),
+                    hsum(acc_ep),
+                    hsum(acc_rp),
+                );
+            }
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let (mut ee, mut rr, mut pp, mut er, mut ep, mut rp) = (0i32, 0i32, 0i32, 0i32, 0i32, 0i32);
+        for i in 0..BIO_VEC_G128_GROUP_SIZE {
+            let ei = e[i] as i32;
+            let ri = r[i] as i32;
+            let pi = p[i] as i32;
+            ee += ei * ei;
+            rr += ri * ri;
+            pp += pi * pi;
+            er += ei * ri;
+            ep += ei * pi;
+            rp += ri * pi;
+        }
+        (ee, rr, pp, er, ep, rp)
+    }
+}
+
+/// True zero-dequant hardware SIMD `EnzRef` role-contrast kernel directly over 1280-D
+/// `BioVecInt8G128` inline varlenas (`aarch64` NEON `SDOT`/`vmull_s8` + `x86_64` AVX2 + scalar).
+///
+/// Algebraically decomposes per-group inner products inside `i32` SIMD lanes using only the 6
+/// integer Gram moments `(e·e, r·r, p·p, e·r, e·p, r·p)` and reduces in `f64` across the 10
+/// groups (zero `[f32; 128]` dequantization arrays, exact antisymmetry, zero cancellation loss).
 #[inline]
 pub fn pgbio_simd_enzref_contrast_g128(
     e: &BioVecInt8G128,
     r: &BioVecInt8G128,
     p: &BioVecInt8G128,
 ) -> (f32, f32, f32, f32) {
-    let mut dot = 0.0f32;
-    let mut n_react = 0.0f32;
-    let mut n_prod = 0.0f32;
-    let mut n_cat = 0.0f32;
+    let mut dot = 0.0f64;
+    let mut n_react = 0.0f64;
+    let mut n_prod = 0.0f64;
+    let mut n_cat = 0.0f64;
     for g in 0..BIO_VEC_G128_GROUPS {
-        let se = pgbio_f16_bits_to_f32(e.scales_f16[g]);
-        let sr = pgbio_f16_bits_to_f32(r.scales_f16[g]);
-        let sp = pgbio_f16_bits_to_f32(p.scales_f16[g]);
+        let se = pgbio_f16_bits_to_f32(e.scales_f16[g]) as f64;
+        let sr = pgbio_f16_bits_to_f32(r.scales_f16[g]) as f64;
+        let sp = pgbio_f16_bits_to_f32(p.scales_f16[g]) as f64;
         let base = g * BIO_VEC_G128_GROUP_SIZE;
-        let mut e_f = [0.0f32; BIO_VEC_G128_GROUP_SIZE];
-        let mut r_f = [0.0f32; BIO_VEC_G128_GROUP_SIZE];
-        let mut p_f = [0.0f32; BIO_VEC_G128_GROUP_SIZE];
-        for j in 0..BIO_VEC_G128_GROUP_SIZE {
-            let idx = base + j;
-            e_f[j] = (e.quants[idx] as f32) * se;
-            r_f[j] = (r.quants[idx] as f32) * sr;
-            p_f[j] = (p.quants[idx] as f32) * sp;
-        }
-        let (d_g, nr_g, np_g, nc_g) =
-            pgbio_simd_enzref_contrast_full(&e_f, &r_f, &p_f, BIO_VEC_G128_GROUP_SIZE);
-        dot += d_g;
-        n_react += nr_g;
-        n_prod += np_g;
-        n_cat += nc_g;
+        let end = base + BIO_VEC_G128_GROUP_SIZE;
+        let (ee, rr, pp, er, ep, rp) = pgbio_simd_i8_group128_triplet_dots(
+            &e.quants[base..end],
+            &r.quants[base..end],
+            &p.quants[base..end],
+        );
+        let ee_f = ee as f64;
+        let rr_f = rr as f64;
+        let pp_f = pp as f64;
+        let er_f = er as f64;
+        let ep_f = ep as f64;
+        let rp_f = rp as f64;
+
+        let se2 = se * se;
+        let sr2 = sr * sr;
+        let sp2 = sp * sp;
+        let ser = se * sr;
+        let sep = se * sp;
+        let srp = sr * sp;
+
+        // d_react = sr*r - se*e, d_prod = sp*p - se*e, c_fwd = sp*p - sr*r
+        n_react += sr2 * rr_f - 2.0 * ser * er_f + se2 * ee_f;
+        n_prod += sp2 * pp_f - 2.0 * sep * ep_f + se2 * ee_f;
+        n_cat += sp2 * pp_f - 2.0 * srp * rp_f + sr2 * rr_f;
+        dot += srp * rp_f - sr2 * rr_f - sep * ep_f + ser * er_f;
     }
-    (dot, n_react, n_prod, n_cat)
+    (
+        dot as f32,
+        n_react.max(0.0) as f32,
+        n_prod.max(0.0) as f32,
+        n_cat.max(0.0) as f32,
+    )
+}
+
+/// Reports which SIMD integer dot-product backend is active for `BioVecInt8G128` (`EnzRef` / dot).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_simd_i8_backend() -> String {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return "aarch64_neon_sdot".to_string();
+        }
+        return "aarch64_neon_vmull_s8".to_string();
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return "x86_64_avx2_madd_epi16".to_string();
+        }
+        return "x86_64_scalar".to_string();
+    }
+    #[allow(unreachable_code)]
+    "portable_scalar".to_string()
 }
 
 /// Core computation of `EnzRef` reference-centered kinetic role-contrast features from
@@ -22670,7 +22884,8 @@ pub fn bio_chunk_sketch(
     pgbio_encode_chunk_sketch_from_slice(chunk_id, start_pos, end_pos, &vec)
 }
 
-/// Zero-TOAST bridge converting an inline `BioVecInt8G128` varlena directly into a `BioChunkSketch`.
+/// Zero-TOAST, zero-heap-allocation bridge converting an inline `BioVecInt8G128` varlena directly
+/// into a `BioChunkSketch` via a stack-resident `[f32; 1280]` buffer.
 #[pg_extern(immutable, parallel_safe)]
 pub fn bio_chunk_sketch_g128(
     chunk_id: i32,
@@ -22678,8 +22893,16 @@ pub fn bio_chunk_sketch_g128(
     end_pos: i32,
     qvec: PgVarlena<BioVecInt8G128>,
 ) -> BioChunkSketch {
-    let decoded = bio_vec_int8_g128_decode(qvec);
-    pgbio_encode_chunk_sketch_from_slice(chunk_id, start_pos, end_pos, &decoded)
+    let mut stack_buf = [0.0f32; BIO_VEC_G128_DIM];
+    for g in 0..BIO_VEC_G128_GROUPS {
+        let scale = pgbio_f16_bits_to_f32(qvec.scales_f16[g]);
+        let base = g * BIO_VEC_G128_GROUP_SIZE;
+        for j in 0..BIO_VEC_G128_GROUP_SIZE {
+            let idx = base + j;
+            stack_buf[idx] = (qvec.quants[idx] as f32) * scale;
+        }
+    }
+    pgbio_encode_chunk_sketch_from_slice(chunk_id, start_pos, end_pos, &stack_buf)
 }
 
 #[pg_extern(immutable, parallel_safe)]
@@ -23635,6 +23858,888 @@ $$;
         bio_unnest_dual_cohit_topk,
         "pg_bio_search_homologs",
         sequence_entropy
+    ]
+);
+
+// =====================================================================
+// Layer 30: `3Dn` Interpretable 15 Å Neighborhood Structural Alphabet
+// (Zerefa, Cool, Singh & Petti, Bioinformatics 41(10), btaf458, Oct 2025)
+//
+// Pure-geometry, SE(3)-invariant, zero-GPU local packing alphabet orthogonal
+// to Foldseek/ProstT5 `3Di`. Computes a 1,000-bin blurred spherical histogram
+// (5 radial shells x 5 equal-solid-angle polar bands x 10 cyclic azimuth
+// sectors x 4 neighbor SS states) for residues with |j - i| > min_seq_sep
+// and d <= cutoff_a (default 15 Å), then assigns one of 20 interpretable
+// landmark states via exact weighted (generalized) Jaccard similarity.
+//
+// Ships official extension catalog tables (`bio_3dn_params`,
+// `bio_3dn_landmarks`, `bio_3dn_substitution_matrix`), inline `< 200 B`
+// zero-TOAST `Bio3DnSketch` with 128-bit 64-hot POPCNT k-mer sketch,
+// parallel-safe streaming aggregate `bio_3dn_sketch_agg`, planner-visible
+// `<#>` distance operator, and Scientist DSL schema `alpha3dn.*`.
+// =====================================================================
+
+pub const BIO_3DN_N_RADIAL: usize = 5;
+pub const BIO_3DN_N_POLAR: usize = 5;
+pub const BIO_3DN_N_AZIMUTH: usize = 10;
+pub const BIO_3DN_N_SS: usize = 4; // 0=Coil/Other, 1=Right-Helix, 2=Beta-Sheet, 3=Left-Helix/Turn
+pub const BIO_3DN_N_BINS: usize = BIO_3DN_N_RADIAL * BIO_3DN_N_POLAR * BIO_3DN_N_AZIMUTH * BIO_3DN_N_SS; // 1000
+pub const BIO_3DN_N_LANDMARKS: usize = 20;
+pub const BIO_3DN_ALPHABET: [u8; BIO_3DN_N_LANDMARKS] = *b"ABCDEFGHIJKLMNOPQRST";
+
+const BIO_3DN_RADIAL_EDGES: [f32; BIO_3DN_N_RADIAL + 1] = [0.0, 5.5, 8.0, 10.5, 13.0, 15.0];
+
+#[derive(Copy, Clone)]
+struct Bio3DnLandmarkSpec {
+    symbol: char,
+    label: &'static str,
+    dominant_ss: &'static str,
+    #[allow(dead_code)]
+    mean_radius_a: f32,
+    mean_neighbors: f32,
+    radial_weights: [f32; BIO_3DN_N_RADIAL],
+    ss_weights: [f32; BIO_3DN_N_SS],
+    polar_weights: [f32; BIO_3DN_N_POLAR],
+    azimuth_mode: u8, // 0=isotropic, 1=unilateral, 2=bimodal, 3=quad/axial
+}
+
+const BIO_3DN_LANDMARK_SPECS: [Bio3DnLandmarkSpec; BIO_3DN_N_LANDMARKS] = [
+    Bio3DnLandmarkSpec { symbol: 'A', label: "Solvent-Exposed Coil / Terminus",        dominant_ss: "Coil",       mean_radius_a: 13.2, mean_neighbors: 1.0,  radial_weights: [0.00, 0.05, 0.15, 0.30, 0.50], ss_weights: [0.75, 0.10, 0.05, 0.10], polar_weights: [0.20, 0.20, 0.20, 0.20, 0.20], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'B', label: "Deep Buried alpha-Helix Core",           dominant_ss: "Helix",      mean_radius_a: 9.4,  mean_neighbors: 26.0, radial_weights: [0.06, 0.24, 0.30, 0.24, 0.16], ss_weights: [0.10, 0.80, 0.05, 0.05], polar_weights: [0.16, 0.22, 0.24, 0.22, 0.16], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'C', label: "Parallel alpha-Helix Bundle Wall",       dominant_ss: "Helix",      mean_radius_a: 10.6, mean_neighbors: 18.0, radial_weights: [0.04, 0.16, 0.28, 0.28, 0.24], ss_weights: [0.12, 0.76, 0.07, 0.05], polar_weights: [0.08, 0.20, 0.44, 0.20, 0.08], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'D', label: "Antiparallel alpha-Helix Interface",     dominant_ss: "Helix",      mean_radius_a: 10.1, mean_neighbors: 20.0, radial_weights: [0.05, 0.20, 0.32, 0.25, 0.18], ss_weights: [0.12, 0.75, 0.06, 0.07], polar_weights: [0.10, 0.25, 0.30, 0.25, 0.10], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'E', label: "Surface Amphipathic alpha-Helix Rim",    dominant_ss: "Helix",      mean_radius_a: 11.4, mean_neighbors: 11.0, radial_weights: [0.03, 0.12, 0.25, 0.32, 0.28], ss_weights: [0.22, 0.64, 0.08, 0.06], polar_weights: [0.05, 0.15, 0.35, 0.30, 0.15], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'F', label: "Capped alpha-Helix N/C Junction",        dominant_ss: "Helix/Coil", mean_radius_a: 10.8, mean_neighbors: 15.0, radial_weights: [0.04, 0.18, 0.28, 0.28, 0.22], ss_weights: [0.34, 0.50, 0.06, 0.10], polar_weights: [0.32, 0.26, 0.18, 0.14, 0.10], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'G', label: "Deep Buried beta-Sandwich Core",         dominant_ss: "Sheet",      mean_radius_a: 9.2,  mean_neighbors: 28.0, radial_weights: [0.08, 0.26, 0.30, 0.22, 0.14], ss_weights: [0.10, 0.06, 0.78, 0.06], polar_weights: [0.16, 0.22, 0.24, 0.22, 0.16], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'H', label: "Antiparallel beta-Sheet Packing Face",   dominant_ss: "Sheet",      mean_radius_a: 9.8,  mean_neighbors: 21.0, radial_weights: [0.12, 0.28, 0.26, 0.20, 0.14], ss_weights: [0.12, 0.06, 0.76, 0.06], polar_weights: [0.08, 0.18, 0.48, 0.18, 0.08], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'I', label: "Parallel beta-Sheet Flank",              dominant_ss: "Sheet",      mean_radius_a: 10.5, mean_neighbors: 19.0, radial_weights: [0.06, 0.20, 0.30, 0.26, 0.18], ss_weights: [0.14, 0.10, 0.70, 0.06], polar_weights: [0.12, 0.24, 0.28, 0.24, 0.12], azimuth_mode: 3 },
+    Bio3DnLandmarkSpec { symbol: 'J', label: "Exposed beta-Strand Edge",               dominant_ss: "Sheet",      mean_radius_a: 11.2, mean_neighbors: 11.0, radial_weights: [0.06, 0.16, 0.26, 0.28, 0.24], ss_weights: [0.22, 0.08, 0.62, 0.08], polar_weights: [0.08, 0.18, 0.36, 0.26, 0.12], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'K', label: "TIM-Barrel alpha/beta Core Interface",   dominant_ss: "Mixed",      mean_radius_a: 9.6,  mean_neighbors: 25.0, radial_weights: [0.06, 0.24, 0.30, 0.24, 0.16], ss_weights: [0.14, 0.42, 0.38, 0.06], polar_weights: [0.16, 0.22, 0.24, 0.22, 0.16], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'L', label: "Rossmann alpha/beta Pocket Wall",        dominant_ss: "Mixed",      mean_radius_a: 10.4, mean_neighbors: 20.0, radial_weights: [0.05, 0.19, 0.30, 0.26, 0.20], ss_weights: [0.18, 0.34, 0.40, 0.08], polar_weights: [0.10, 0.20, 0.38, 0.22, 0.10], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'M', label: "Mixed alpha/beta Allosteric Hinge",      dominant_ss: "Mixed",      mean_radius_a: 11.0, mean_neighbors: 16.0, radial_weights: [0.03, 0.14, 0.26, 0.32, 0.25], ss_weights: [0.30, 0.30, 0.30, 0.10], polar_weights: [0.14, 0.22, 0.28, 0.22, 0.14], azimuth_mode: 3 },
+    Bio3DnLandmarkSpec { symbol: 'N', label: "Buried Coil / Active-Site Nest",         dominant_ss: "Coil",       mean_radius_a: 9.9,  mean_neighbors: 21.0, radial_weights: [0.06, 0.22, 0.28, 0.26, 0.18], ss_weights: [0.62, 0.16, 0.14, 0.08], polar_weights: [0.18, 0.21, 0.22, 0.21, 0.18], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'O', label: "Left-Handed Helix / Tight Turn Pocket",  dominant_ss: "Turn",       mean_radius_a: 10.0, mean_neighbors: 17.0, radial_weights: [0.10, 0.24, 0.26, 0.22, 0.18], ss_weights: [0.24, 0.14, 0.12, 0.50], polar_weights: [0.12, 0.24, 0.28, 0.24, 0.12], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'P', label: "Helix-Turn-Helix Groove Face",           dominant_ss: "Helix/Turn", mean_radius_a: 10.9, mean_neighbors: 14.0, radial_weights: [0.05, 0.18, 0.27, 0.28, 0.22], ss_weights: [0.18, 0.44, 0.06, 0.32], polar_weights: [0.10, 0.16, 0.28, 0.28, 0.18], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'Q', label: "Sparse Surface alpha-Helix Tip",         dominant_ss: "Helix",      mean_radius_a: 12.6, mean_neighbors: 6.0,  radial_weights: [0.01, 0.06, 0.18, 0.34, 0.41], ss_weights: [0.22, 0.62, 0.08, 0.08], polar_weights: [0.10, 0.18, 0.28, 0.24, 0.20], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'R', label: "Sparse Surface beta-Hairpin Tip",        dominant_ss: "Sheet",      mean_radius_a: 12.4, mean_neighbors: 6.5,  radial_weights: [0.02, 0.08, 0.20, 0.32, 0.38], ss_weights: [0.22, 0.08, 0.58, 0.12], polar_weights: [0.12, 0.18, 0.26, 0.24, 0.20], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'S', label: "Outer-Shell Crowded Packing Rim",        dominant_ss: "Mixed",      mean_radius_a: 12.2, mean_neighbors: 22.0, radial_weights: [0.01, 0.06, 0.16, 0.34, 0.43], ss_weights: [0.26, 0.34, 0.30, 0.10], polar_weights: [0.18, 0.21, 0.22, 0.21, 0.18], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'T', label: "Exposed Flexible Turn / Loop",           dominant_ss: "Coil/Turn",  mean_radius_a: 12.9, mean_neighbors: 4.0,  radial_weights: [0.01, 0.06, 0.16, 0.32, 0.45], ss_weights: [0.48, 0.10, 0.08, 0.34], polar_weights: [0.18, 0.20, 0.24, 0.20, 0.18], azimuth_mode: 0 },
+];
+
+#[inline(always)]
+fn pgbio_3dn_bin_index(r: usize, p: usize, a: usize, s: usize) -> usize {
+    (((r * BIO_3DN_N_POLAR + p) * BIO_3DN_N_AZIMUTH + a) * BIO_3DN_N_SS) + s
+}
+
+#[inline(always)]
+fn pgbio_3dn_azimuth_weight(mode: u8, a: usize) -> f32 {
+    let angle = (a as f32) * (std::f32::consts::TAU / (BIO_3DN_N_AZIMUTH as f32));
+    let w = match mode {
+        1 => 0.25 + 0.75 * (0.5 + 0.5 * angle.cos()),
+        2 => 0.25 + 0.75 * (0.5 + 0.5 * (2.0 * angle).cos()),
+        3 => 0.30 + 0.70 * (0.5 + 0.5 * (4.0 * angle).cos()),
+        _ => 1.0,
+    };
+    w
+}
+
+/// Projects all 20 interpretable `3Dn` landmark specs into normalized 1,000-bin blurry vectors
+/// matching the exact `(5 radial × 5 polar × 10 azimuth × 4 SS)` layout of `bio_3dn_encode_coords`.
+fn pgbio_3dn_build_landmark_vectors() -> Vec<[f32; BIO_3DN_N_BINS]> {
+    let mut out = vec![[0.0f32; BIO_3DN_N_BINS]; BIO_3DN_N_LANDMARKS];
+    for (k, spec) in BIO_3DN_LANDMARK_SPECS.iter().enumerate() {
+        let mut az_w = [0.0f32; BIO_3DN_N_AZIMUTH];
+        let mut az_sum = 0.0f32;
+        for a in 0..BIO_3DN_N_AZIMUTH {
+            az_w[a] = pgbio_3dn_azimuth_weight(spec.azimuth_mode, a);
+            az_sum += az_w[a];
+        }
+        let inv_az = 1.0 / az_sum.max(1e-6);
+        let scale = spec.mean_neighbors;
+        for r in 0..BIO_3DN_N_RADIAL {
+            let rw = spec.radial_weights[r] * scale;
+            for p in 0..BIO_3DN_N_POLAR {
+                let rpw = rw * spec.polar_weights[p];
+                for a in 0..BIO_3DN_N_AZIMUTH {
+                    let rpaw = rpw * (az_w[a] * inv_az);
+                    for s in 0..BIO_3DN_N_SS {
+                        out[k][pgbio_3dn_bin_index(r, p, a, s)] = rpaw * spec.ss_weights[s];
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact generalized (weighted) Jaccard similarity between two non-negative vectors:
+/// `sum_b min(v1[b], v2[b]) / sum_b max(v1[b], v2[b])`.
+#[inline]
+pub fn pgbio_weighted_jaccard(v1: &[f32], v2: &[f32]) -> f32 {
+    let n = v1.len().min(v2.len());
+    let mut num = 0.0f32;
+    let mut den = 0.0f32;
+    for i in 0..n {
+        let a = v1[i].max(0.0);
+        let b = v2[i].max(0.0);
+        num += a.min(b);
+        den += a.max(b);
+    }
+    if den > 1e-9 {
+        (num / den).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn pgbio_3dn_landmark_sub_score(landmarks: &[[f32; BIO_3DN_N_BINS]], a: usize, b: usize) -> f32 {
+    if a >= BIO_3DN_N_LANDMARKS || b >= BIO_3DN_N_LANDMARKS {
+        return -2.0;
+    }
+    if a == b {
+        return 6.0;
+    }
+    let j = pgbio_weighted_jaccard(&landmarks[a], &landmarks[b]);
+    // Centered BLOSUM-like log-odds scaling in [-4.0, +5.0]
+    (j * 9.0 - 4.0).clamp(-4.0, 5.0)
+}
+
+#[inline]
+fn pgbio_3dn_vsub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn pgbio_3dn_vdot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn pgbio_3dn_vcross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn pgbio_3dn_vnorm(a: [f32; 3]) -> [f32; 3] {
+    let l = pgbio_3dn_vdot(a, a).sqrt();
+    if l > 1e-6 {
+        [a[0] / l, a[1] / l, a[2] / l]
+    } else {
+        [1.0, 0.0, 0.0]
+    }
+}
+
+/// Builds a right-handed, strictly SE(3)-equivariant orthonormal frame `(u1, u2, u3)` at residue `i`.
+/// Uses the nearest non-degenerate backbone triple `(i-1, i, i+1)` (shifted to `(0, 1, 2)` at N-terminus
+/// and `(n-3, n-2, n-1)` at C-terminus so terminal frames never fall back to world axes).
+fn pgbio_3dn_local_frame(coords: &[[f32; 3]], i: usize) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let n = coords.len();
+    if n < 3 {
+        return ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    }
+    let mid = i.clamp(1, n - 2);
+    let prev = coords[mid - 1];
+    let curr = coords[mid];
+    let next = coords[mid + 1];
+    let tangent = pgbio_3dn_vsub(next, prev);
+    let u1 = if pgbio_3dn_vdot(tangent, tangent) > 1e-8 {
+        pgbio_3dn_vnorm(tangent)
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+
+    let v1 = pgbio_3dn_vsub(prev, curr);
+    let v2 = pgbio_3dn_vsub(next, curr);
+    let raw_n = pgbio_3dn_vcross(v1, v2);
+    let u3 = if pgbio_3dn_vdot(raw_n, raw_n) > 1e-8 {
+        pgbio_3dn_vnorm(raw_n)
+    } else {
+        let fallback = if u1[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        pgbio_3dn_vnorm(pgbio_3dn_vcross(u1, fallback))
+    };
+    let u2 = pgbio_3dn_vnorm(pgbio_3dn_vcross(u3, u1));
+    (u1, u2, u3)
+}
+
+#[inline]
+fn pgbio_3dn_radial_bin(dist: f32, cutoff: f32) -> usize {
+    if (cutoff - 15.0).abs() < 1e-3 {
+        for r in 0..BIO_3DN_N_RADIAL {
+            if dist <= BIO_3DN_RADIAL_EDGES[r + 1] {
+                return r;
+            }
+        }
+        return BIO_3DN_N_RADIAL - 1;
+    }
+    let frac = (dist / cutoff.max(1e-3)).clamp(0.0, 0.9999);
+    (frac * (BIO_3DN_N_RADIAL as f32)) as usize
+}
+
+/// Applies the row-normalized Markov spatial transition blur to a sparse 1,000-bin histogram:
+/// `self = 0.44, radial ±1 = 0.08 each, polar ±1 = 0.08 each, azimuth ±1 (cyclic) = 0.12 each`.
+fn pgbio_3dn_apply_blur(raw_hits: &[(usize, usize, usize, usize)], out: &mut [f32; BIO_3DN_N_BINS]) {
+    out.fill(0.0);
+    for &(r, p, a, s) in raw_hits {
+        out[pgbio_3dn_bin_index(r, p, a, s)] += 0.44;
+        let r_lo = r.saturating_sub(1);
+        let r_hi = (r + 1).min(BIO_3DN_N_RADIAL - 1);
+        out[pgbio_3dn_bin_index(r_lo, p, a, s)] += 0.08;
+        out[pgbio_3dn_bin_index(r_hi, p, a, s)] += 0.08;
+        let p_lo = p.saturating_sub(1);
+        let p_hi = (p + 1).min(BIO_3DN_N_POLAR - 1);
+        out[pgbio_3dn_bin_index(r, p_lo, a, s)] += 0.08;
+        out[pgbio_3dn_bin_index(r, p_hi, a, s)] += 0.08;
+        let a_lo = (a + BIO_3DN_N_AZIMUTH - 1) % BIO_3DN_N_AZIMUTH;
+        let a_hi = (a + 1) % BIO_3DN_N_AZIMUTH;
+        out[pgbio_3dn_bin_index(r, p, a_lo, s)] += 0.12;
+        out[pgbio_3dn_bin_index(r, p, a_hi, s)] += 0.12;
+    }
+}
+
+/// Inline zero-TOAST `Bio3DnSketch` storing a 128-bit 64-hot POPCNT k-mer sketch over the
+/// interpretable 20-letter `3Dn` 15 Å packing alphabet plus structural environment summaries.
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct Bio3DnSketch {
+    pub n_residues: i32,
+    pub mean_entropy: f32,
+    pub buried_frac: f32,
+    pub helix_env_frac: f32,
+    pub sheet_env_frac: f32,
+    pub dominant_sym: u8,
+    pub flags: u8,
+    pub bits: [u64; 2],
+}
+
+fn pgbio_3dn_sym_to_idx(b: u8) -> Option<usize> {
+    let up = b.to_ascii_uppercase();
+    if (b'A'..=b'T').contains(&up) {
+        Some((up - b'A') as usize)
+    } else {
+        None
+    }
+}
+
+fn pgbio_3dn_sketch_from_indices(syms: &[usize], flags: u8) -> Bio3DnSketch {
+    let n = syms.len();
+    if n == 0 {
+        return Bio3DnSketch {
+            n_residues: 0,
+            mean_entropy: 0.0,
+            buried_frac: 0.0,
+            helix_env_frac: 0.0,
+            sheet_env_frac: 0.0,
+            dominant_sym: 0,
+            flags,
+            bits: [0xAAAA_AAAA_AAAA_AAAA, 0xAAAA_AAAA_AAAA_AAAA],
+        };
+    }
+
+    let mut counts = [0u32; BIO_3DN_N_LANDMARKS];
+    let mut accum = [0.0f64; 128];
+    let mut buried = 0u32;
+    let mut helix_env = 0u32;
+    let mut sheet_env = 0u32;
+
+    for i in 0..n {
+        let s0 = syms[i] as u64;
+        counts[syms[i]] += 1;
+        // Environment classification from canonical landmark roles
+        if matches!(syms[i], 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 13 | 14 | 18) {
+            buried += 1;
+        }
+        if matches!(syms[i], 1 | 2 | 3 | 4 | 5 | 10 | 11 | 12 | 15 | 16) {
+            helix_env += 1;
+        }
+        if matches!(syms[i], 6 | 7 | 8 | 9 | 10 | 11 | 12 | 17) {
+            sheet_env += 1;
+        }
+
+        let s1 = syms[(i + 1) % n] as u64;
+        let s2 = syms[(i + 2) % n] as u64;
+        let s4 = syms[(i + 4) % n] as u64;
+        let trimer_key = (s0 * 400 + s1 * 20 + s2).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let spaced_key = (s0 * 400 + s2 * 20 + s4).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let h_lo = fmix64(trimer_key ^ 0xA5A5_5A5A_1234_5678);
+        let h_hi = fmix64(spaced_key ^ 0x5A5A_A5A5_8765_4321);
+        for b in 0..64 {
+            accum[b] += if ((h_lo >> b) & 1) != 0 { 1.0 } else { -1.0 };
+            accum[64 + b] += if ((h_hi >> b) & 1) != 0 { 1.0 } else { -1.0 };
+        }
+    }
+
+    let mut dom_sym = 0usize;
+    let mut dom_cnt = 0u32;
+    let mut ent = 0.0f64;
+    let nf = n as f64;
+    for (idx, &c) in counts.iter().enumerate() {
+        if c > dom_cnt {
+            dom_cnt = c;
+            dom_sym = idx;
+        }
+        if c > 0 {
+            let p = (c as f64) / nf;
+            ent -= p * p.ln();
+        }
+    }
+    let norm_ent = (ent / (BIO_3DN_N_LANDMARKS as f64).ln()).clamp(0.0, 1.0) as f32;
+
+    let mut order: [usize; 128] = std::array::from_fn(|i| i);
+    order.sort_by(|&a, &b| {
+        accum[b]
+            .partial_cmp(&accum[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    let mut bits = [0u64; 2];
+    for &bit_idx in order.iter().take(64) {
+        bits[bit_idx >> 6] |= 1u64 << (bit_idx & 63);
+    }
+
+    Bio3DnSketch {
+        n_residues: n as i32,
+        mean_entropy: norm_ent,
+        buried_frac: (buried as f32) / (n as f32),
+        helix_env_frac: (helix_env as f32) / (n as f32),
+        sheet_env_frac: (sheet_env as f32) / (n as f32),
+        dominant_sym: dom_sym as u8,
+        flags,
+        bits,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Bio3DnResidueOut {
+    res_idx: i32,
+    landmark_id: usize,
+    jaccard: f32,
+    neighbor_count: i32,
+    mean_radius: f32,
+}
+
+fn pgbio_3dn_encode_core(
+    res_idx: &[i32],
+    xs: &[f32],
+    ys: &[f32],
+    zs: &[f32],
+    ss_states: &[i16],
+    cutoff_a: f32,
+    min_seq_sep: i32,
+) -> (Vec<Bio3DnResidueOut>, String, f32, Bio3DnSketch) {
+    let n = res_idx
+        .len()
+        .min(xs.len())
+        .min(ys.len())
+        .min(zs.len())
+        .min(ss_states.len());
+    if n == 0 {
+        return (
+            Vec::new(),
+            String::new(),
+            0.0,
+            pgbio_3dn_sketch_from_indices(&[], 0),
+        );
+    }
+    let cutoff = cutoff_a.max(3.0);
+    let cutoff_sq = cutoff * cutoff;
+    let sep = min_seq_sep.max(0) as usize;
+    let coords: Vec<[f32; 3]> = (0..n).map(|i| [xs[i], ys[i], zs[i]]).collect();
+    let landmarks = pgbio_3dn_build_landmark_vectors();
+
+    let mut blurred = [0.0f32; BIO_3DN_N_BINS];
+    let mut raw_hits: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(64);
+    let mut detail = Vec::with_capacity(n);
+    let mut syms = Vec::with_capacity(n);
+    let mut seq = String::with_capacity(n);
+    let mut jac_sum = 0.0f32;
+
+    for i in 0..n {
+        let (u1, u2, u3) = pgbio_3dn_local_frame(&coords, i);
+        raw_hits.clear();
+        let mut rad_sum = 0.0f32;
+
+        for j in 0..n {
+            let seq_dist = if i >= j { i - j } else { j - i };
+            if seq_dist <= sep {
+                continue;
+            }
+            let dvec = pgbio_3dn_vsub(coords[j], coords[i]);
+            let d2 = pgbio_3dn_vdot(dvec, dvec);
+            if d2 <= 1e-6 || d2 > cutoff_sq {
+                continue;
+            }
+            let dist = d2.sqrt();
+            rad_sum += dist;
+
+            let lx = pgbio_3dn_vdot(dvec, u1);
+            let ly = pgbio_3dn_vdot(dvec, u2);
+            let lz = pgbio_3dn_vdot(dvec, u3);
+
+            let r_bin = pgbio_3dn_radial_bin(dist, cutoff);
+            let cos_theta = (lz / dist).clamp(-1.0, 0.9999);
+            let p_bin = (((cos_theta + 1.0) * 0.5) * (BIO_3DN_N_POLAR as f32))
+                .floor()
+                .clamp(0.0, (BIO_3DN_N_POLAR - 1) as f32) as usize;
+            let phi = ly.atan2(lx); // [-pi, pi]
+            let a_bin = (((phi + std::f32::consts::PI) / std::f32::consts::TAU)
+                * (BIO_3DN_N_AZIMUTH as f32))
+                .floor()
+                .clamp(0.0, (BIO_3DN_N_AZIMUTH - 1) as f32) as usize;
+            let s_bin = (ss_states[j].clamp(0, (BIO_3DN_N_SS - 1) as i16)) as usize;
+            raw_hits.push((r_bin, p_bin, a_bin, s_bin));
+        }
+
+        let n_cnt = raw_hits.len() as i32;
+        let mean_r = if n_cnt > 0 { rad_sum / (n_cnt as f32) } else { 0.0 };
+
+        let (best_k, best_j) = if n_cnt == 0 {
+            (0usize, 1.0f32)
+        } else {
+            pgbio_3dn_apply_blur(&raw_hits, &mut blurred);
+            let mut bk = 0usize;
+            let mut bj = -1.0f32;
+            for (k, lm) in landmarks.iter().enumerate() {
+                let jw = pgbio_weighted_jaccard(&blurred, lm);
+                if jw > bj {
+                    bj = jw;
+                    bk = k;
+                }
+            }
+            (bk, bj.max(0.0))
+        };
+
+        jac_sum += best_j;
+        syms.push(best_k);
+        seq.push(BIO_3DN_ALPHABET[best_k] as char);
+        detail.push(Bio3DnResidueOut {
+            res_idx: res_idx[i],
+            landmark_id: best_k,
+            jaccard: best_j,
+            neighbor_count: n_cnt,
+            mean_radius: mean_r,
+        });
+    }
+
+    let mean_jac = jac_sum / (n as f32);
+    let sketch = pgbio_3dn_sketch_from_indices(&syms, 1);
+    (detail, seq, mean_jac, sketch)
+}
+
+/// Exact generalized (weighted) Jaccard similarity exposed to SQL.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_weighted_jaccard(v1: Vec<f32>, v2: Vec<f32>) -> f32 {
+    pgbio_weighted_jaccard(&v1, &v2)
+}
+
+/// Encodes per-residue Cα coordinates and secondary-structure states (`0=Coil, 1=Helix, 2=Sheet, 3=Turn`)
+/// into the interpretable 20-letter `3Dn` 15 Å packing alphabet + zero-TOAST `Bio3DnSketch`.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_encode_coords(
+    res_idx: Vec<i32>,
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    zs: Vec<f32>,
+    ss_states: Vec<i16>,
+    cutoff_a: default!(f32, 15.0),
+    min_seq_sep: default!(i32, 5),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(n_residues, i32),
+        name!(seq_3dn, String),
+        name!(mean_entropy_3dn, f32),
+        name!(mean_jaccard, f32),
+        name!(sketch_3dn, Bio3DnSketch),
+    ),
+> {
+    let (_detail, seq, mean_jac, sketch) =
+        pgbio_3dn_encode_core(&res_idx, &xs, &ys, &zs, &ss_states, cutoff_a, min_seq_sep);
+    pgrx::iter::TableIterator::once((sketch.n_residues, seq, sketch.mean_entropy, mean_jac, sketch))
+}
+
+/// Returns interpretable per-residue `3Dn` packing explanations (optionally filtered to `query_pos`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_residue_detail(
+    res_idx: Vec<i32>,
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    zs: Vec<f32>,
+    ss_states: Vec<i16>,
+    query_pos: default!(Option<i32>, "NULL"),
+    cutoff_a: default!(f32, 15.0),
+    min_seq_sep: default!(i32, 5),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(res_idx, i32),
+        name!(sym_3dn, String),
+        name!(landmark_id, i16),
+        name!(jaccard_score, f32),
+        name!(neighbor_count, i32),
+        name!(packing_label, String),
+        name!(dominant_ss, String),
+        name!(radial_shell_mean_a, f32),
+    ),
+> {
+    let (detail, _seq, _mj, _sk) =
+        pgbio_3dn_encode_core(&res_idx, &xs, &ys, &zs, &ss_states, cutoff_a, min_seq_sep);
+    let rows = detail
+        .into_iter()
+        .filter(|d| query_pos.is_none() || query_pos == Some(d.res_idx))
+        .map(|d| {
+            let spec = &BIO_3DN_LANDMARK_SPECS[d.landmark_id];
+            (
+                d.res_idx,
+                spec.symbol.to_string(),
+                d.landmark_id as i16,
+                d.jaccard,
+                d.neighbor_count,
+                spec.label.to_string(),
+                spec.dominant_ss.to_string(),
+                d.mean_radius,
+            )
+        })
+        .collect::<Vec<_>>();
+    pgrx::iter::TableIterator::new(rows.into_iter())
+}
+
+/// Encodes a 20-letter `3Dn` alphabet string (`A`–`T`) into an inline `Bio3DnSketch`.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_sketch_from_seq(seq_3dn: &str) -> Bio3DnSketch {
+    let syms: Vec<usize> = seq_3dn.bytes().filter_map(pgbio_3dn_sym_to_idx).collect();
+    pgbio_3dn_sketch_from_indices(&syms, 2)
+}
+
+/// Returns the 128-bit 64-hot POPCNT cosine similarity, Tanimoto, and Hamming distance between two `Bio3DnSketch` values.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_sketch_similarity(
+    a: Bio3DnSketch,
+    b: Bio3DnSketch,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(shared_bits, i32),
+        name!(cosine_64hot, f32),
+        name!(tanimoto_64hot, f32),
+        name!(hamming_dist, i32),
+        name!(is_fold_match, bool),
+    ),
+> {
+    let shared = (a.bits[0] & b.bits[0]).count_ones() + (a.bits[1] & b.bits[1]).count_ones();
+    let union = (a.bits[0] | b.bits[0]).count_ones() + (a.bits[1] | b.bits[1]).count_ones();
+    let ham = ((a.bits[0] ^ b.bits[0]).count_ones() + (a.bits[1] ^ b.bits[1]).count_ones()) as i32;
+    let tan = if union > 0 {
+        (shared as f32) / (union as f32)
+    } else {
+        0.0
+    };
+    let cos = ((shared as f32) / 64.0).clamp(0.0, 1.0);
+    pgrx::iter::TableIterator::once((shared as i32, cos, tan, ham, cos >= 0.65))
+}
+
+/// Planner-visible `Bio3DnSketch` cosine distance (`1.0 - cosine_64hot`, lower is closer).
+#[pg_operator(immutable, parallel_safe)]
+#[opname(<#>)]
+pub fn bio_3dn_sketch_distance(a: Bio3DnSketch, b: Bio3DnSketch) -> f32 {
+    let shared = (a.bits[0] & b.bits[0]).count_ones() + (a.bits[1] & b.bits[1]).count_ones();
+    (1.0 - (shared as f32) / 64.0).clamp(0.0, 1.0)
+}
+
+/// Symmetric Smith-Waterman alignment score over two `3Dn` sequences using the 20×20 landmark Jaccard log-odds matrix.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_align_score(
+    seq_a: &str,
+    seq_b: &str,
+    gap_penalty: default!(f32, "-3.0"),
+) -> f32 {
+    let a: Vec<usize> = seq_a.bytes().filter_map(pgbio_3dn_sym_to_idx).collect();
+    let b: Vec<usize> = seq_b.bytes().filter_map(pgbio_3dn_sym_to_idx).collect();
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let landmarks = pgbio_3dn_build_landmark_vectors();
+    let mut sub = [[0.0f32; BIO_3DN_N_LANDMARKS]; BIO_3DN_N_LANDMARKS];
+    for i in 0..BIO_3DN_N_LANDMARKS {
+        for j in 0..BIO_3DN_N_LANDMARKS {
+            sub[i][j] = pgbio_3dn_landmark_sub_score(&landmarks, i, j);
+        }
+    }
+    let m = b.len();
+    let mut prev = vec![0.0f32; m + 1];
+    let mut curr = vec![0.0f32; m + 1];
+    let mut best = 0.0f32;
+    for &ca in &a {
+        curr[0] = 0.0;
+        for (j, &cb) in b.iter().enumerate() {
+            let diag = prev[j] + sub[ca][cb];
+            let up = prev[j + 1] + gap_penalty;
+            let left = curr[j] + gap_penalty;
+            let val = diag.max(up).max(left).max(0.0);
+            curr[j + 1] = val;
+            if val > best {
+                best = val;
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    best
+}
+
+/// Fuses existing Layer 23 `3Di` (`PGFP` blob or raw 16-byte sketch) with orthogonal Layer 30 `3Dn`
+/// (`Bio3DnSketch`) into a dual-alphabet structural homology score.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_dual_alphabet_score(
+    s3di_a: Vec<u8>,
+    s3dn_a: Bio3DnSketch,
+    s3di_b: Vec<u8>,
+    s3dn_b: Bio3DnSketch,
+    w_3di: default!(f32, 0.55),
+    w_3dn: default!(f32, 0.45),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(sim_3di, f32),
+        name!(sim_3dn, f32),
+        name!(fused_score, f32),
+        name!(alpha_agreement, f32),
+        name!(is_twilight_homolog, bool),
+    ),
+> {
+    let slice_a: &[u8] = if s3di_a.len() >= 32 && s3di_a[0..4] == PGFP_MAGIC {
+        &s3di_a[16..32]
+    } else {
+        &s3di_a
+    };
+    let slice_b: &[u8] = if s3di_b.len() >= 32 && s3di_b[0..4] == PGFP_MAGIC {
+        &s3di_b[16..32]
+    } else {
+        &s3di_b
+    };
+    let (_sh3di, cos_3di, _tan_3di, _ham_3di) = pgbio_popcnt128_64hot_metrics(slice_a, slice_b);
+    let sim_3di = cos_3di as f32;
+    let shared_3dn = (s3dn_a.bits[0] & s3dn_b.bits[0]).count_ones()
+        + (s3dn_a.bits[1] & s3dn_b.bits[1]).count_ones();
+    let sim_3dn = ((shared_3dn as f32) / 64.0).clamp(0.0, 1.0);
+    let wsum = (w_3di.max(0.0) + w_3dn.max(0.0)).max(1e-6);
+    let fused = (w_3di.max(0.0) * sim_3di + w_3dn.max(0.0) * sim_3dn) / wsum;
+    let agree = (1.0 - (sim_3di - sim_3dn).abs()).clamp(0.0, 1.0);
+    pgrx::iter::TableIterator::once((sim_3di, sim_3dn, fused, agree, fused >= 0.66))
+}
+
+/// Streaming state for parallel-safe `bio_3dn_sketch_agg(res_idx, sym_3dn)`.
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Bio3DnAggState {
+    pub pairs: Vec<(i32, u8)>,
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_agg_sfunc(
+    state: Option<Bio3DnAggState>,
+    res_idx: Option<i32>,
+    sym_3dn: Option<&str>,
+) -> Option<Bio3DnAggState> {
+    let (Some(r), Some(sym)) = (res_idx, sym_3dn) else {
+        return state;
+    };
+    let Some(first_byte) = sym.bytes().next() else {
+        return state;
+    };
+    let Some(idx) = pgbio_3dn_sym_to_idx(first_byte) else {
+        return state;
+    };
+    let mut st = state.unwrap_or(Bio3DnAggState { pairs: Vec::new() });
+    st.pairs.push((r, idx as u8));
+    Some(st)
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_agg_combine(
+    a: Option<Bio3DnAggState>,
+    b: Option<Bio3DnAggState>,
+) -> Option<Bio3DnAggState> {
+    match (a, b) {
+        (None, x) => x,
+        (x, None) => x,
+        (Some(mut sa), Some(mut sb)) => {
+            sa.pairs.append(&mut sb.pairs);
+            Some(sa)
+        }
+    }
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_agg_ffunc(state: Option<Bio3DnAggState>) -> Bio3DnSketch {
+    let Some(mut st) = state else {
+        return pgbio_3dn_sketch_from_indices(&[], 0);
+    };
+    st.pairs.sort_by_key(|&(r, _)| r);
+    let syms: Vec<usize> = st.pairs.into_iter().map(|(_, s)| s as usize).collect();
+    pgbio_3dn_sketch_from_indices(&syms, 3)
+}
+
+/// Returns the computed 20×20 BLOSUM-style substitution matrix for seeding `bio_3dn_substitution_matrix`.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_3dn_compute_substitution_catalog() -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(sym_a, String),
+        name!(sym_b, String),
+        name!(score, f32),
+        name!(weighted_jaccard, f32),
+    ),
+> {
+    let landmarks = pgbio_3dn_build_landmark_vectors();
+    let mut rows = Vec::with_capacity(BIO_3DN_N_LANDMARKS * BIO_3DN_N_LANDMARKS);
+    for i in 0..BIO_3DN_N_LANDMARKS {
+        for j in 0..BIO_3DN_N_LANDMARKS {
+            let jw = pgbio_weighted_jaccard(&landmarks[i], &landmarks[j]);
+            let sc = if i == j { 6.0 } else { (jw * 9.0 - 4.0).clamp(-4.0, 5.0) };
+            rows.push((
+                BIO_3DN_LANDMARK_SPECS[i].symbol.to_string(),
+                BIO_3DN_LANDMARK_SPECS[j].symbol.to_string(),
+                sc,
+                jw,
+            ));
+        }
+    }
+    pgrx::iter::TableIterator::new(rows.into_iter())
+}
+
+// Official `3Dn` Extension Catalogs, Parallel-Safe Streaming Aggregate & `alpha3dn.*` Scientist DSL
+pgrx::extension_sql!(
+    r#"
+CREATE TABLE IF NOT EXISTS bio_3dn_params (
+    profile_name text PRIMARY KEY,
+    cutoff_a real NOT NULL DEFAULT 15.0,
+    min_seq_sep integer NOT NULL DEFAULT 5,
+    n_radial integer NOT NULL DEFAULT 5,
+    n_polar integer NOT NULL DEFAULT 5,
+    n_azimuth integer NOT NULL DEFAULT 10,
+    n_ss_states integer NOT NULL DEFAULT 4,
+    blur_self real NOT NULL DEFAULT 0.44,
+    blur_radial real NOT NULL DEFAULT 0.08,
+    blur_polar real NOT NULL DEFAULT 0.08,
+    blur_azimuth real NOT NULL DEFAULT 0.12,
+    is_builtin boolean NOT NULL DEFAULT false
+);
+
+INSERT INTO bio_3dn_params
+    (profile_name, cutoff_a, min_seq_sep, n_radial, n_polar, n_azimuth, n_ss_states, blur_self, blur_radial, blur_polar, blur_azimuth, is_builtin)
+VALUES
+    ('btaf458_default', 15.0, 5, 5, 5, 10, 4, 0.44, 0.08, 0.08, 0.12, true),
+    ('tight_active_site', 10.5, 4, 5, 5, 10, 4, 0.44, 0.08, 0.08, 0.12, true)
+ON CONFLICT (profile_name) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS bio_3dn_landmarks (
+    landmark_id smallint PRIMARY KEY,
+    symbol char(1) UNIQUE NOT NULL,
+    packing_label text NOT NULL,
+    dominant_ss text NOT NULL,
+    mean_radius_a real NOT NULL,
+    mean_neighbors real NOT NULL,
+    is_builtin boolean NOT NULL DEFAULT false
+);
+
+INSERT INTO bio_3dn_landmarks
+    (landmark_id, symbol, packing_label, dominant_ss, mean_radius_a, mean_neighbors, is_builtin)
+VALUES
+    (0,  'A', 'Solvent-Exposed Coil / Terminus',       'Coil',       13.2,  1.0, true),
+    (1,  'B', 'Deep Buried alpha-Helix Core',          'Helix',       9.4, 26.0, true),
+    (2,  'C', 'Parallel alpha-Helix Bundle Wall',      'Helix',      10.6, 18.0, true),
+    (3,  'D', 'Antiparallel alpha-Helix Interface',    'Helix',      10.1, 20.0, true),
+    (4,  'E', 'Surface Amphipathic alpha-Helix Rim',   'Helix',      11.4, 11.0, true),
+    (5,  'F', 'Capped alpha-Helix N/C Junction',       'Helix/Coil', 10.8, 15.0, true),
+    (6,  'G', 'Deep Buried beta-Sandwich Core',        'Sheet',       9.2, 28.0, true),
+    (7,  'H', 'Antiparallel beta-Sheet Packing Face',  'Sheet',       9.8, 21.0, true),
+    (8,  'I', 'Parallel beta-Sheet Flank',             'Sheet',      10.5, 19.0, true),
+    (9,  'J', 'Exposed beta-Strand Edge',              'Sheet',      11.2, 11.0, true),
+    (10, 'K', 'TIM-Barrel alpha/beta Core Interface',  'Mixed',       9.6, 25.0, true),
+    (11, 'L', 'Rossmann alpha/beta Pocket Wall',       'Mixed',      10.4, 20.0, true),
+    (12, 'M', 'Mixed alpha/beta Allosteric Hinge',     'Mixed',      11.0, 16.0, true),
+    (13, 'N', 'Buried Coil / Active-Site Nest',        'Coil',        9.9, 21.0, true),
+    (14, 'O', 'Left-Handed Helix / Tight Turn Pocket', 'Turn',       10.0, 17.0, true),
+    (15, 'P', 'Helix-Turn-Helix Groove Face',          'Helix/Turn', 10.9, 14.0, true),
+    (16, 'Q', 'Sparse Surface alpha-Helix Tip',        'Helix',      12.6,  6.0, true),
+    (17, 'R', 'Sparse Surface beta-Hairpin Tip',       'Sheet',      12.4,  6.5, true),
+    (18, 'S', 'Outer-Shell Crowded Packing Rim',       'Mixed',      12.2, 22.0, true),
+    (19, 'T', 'Exposed Flexible Turn / Loop',          'Coil/Turn',  12.9,  4.0, true)
+ON CONFLICT (landmark_id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS bio_3dn_substitution_matrix (
+    sym_a char(1) NOT NULL REFERENCES bio_3dn_landmarks(symbol),
+    sym_b char(1) NOT NULL REFERENCES bio_3dn_landmarks(symbol),
+    score real NOT NULL,
+    weighted_jaccard real NOT NULL,
+    is_builtin boolean NOT NULL DEFAULT true,
+    PRIMARY KEY (sym_a, sym_b)
+);
+
+INSERT INTO bio_3dn_substitution_matrix (sym_a, sym_b, score, weighted_jaccard, is_builtin)
+SELECT sym_a::char(1), sym_b::char(1), score, weighted_jaccard, true
+FROM bio_3dn_compute_substitution_catalog()
+ON CONFLICT (sym_a, sym_b) DO NOTHING;
+
+DO $$
+BEGIN
+    PERFORM pg_catalog.pg_extension_config_dump('bio_3dn_params', 'WHERE NOT is_builtin');
+    PERFORM pg_catalog.pg_extension_config_dump('bio_3dn_landmarks', 'WHERE NOT is_builtin');
+    PERFORM pg_catalog.pg_extension_config_dump('bio_3dn_substitution_matrix', 'WHERE NOT is_builtin');
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
+
+CREATE AGGREGATE bio_3dn_sketch_agg(res_idx integer, sym_3dn text) (
+    SFUNC = bio_3dn_agg_sfunc,
+    STYPE = Bio3DnAggState,
+    COMBINEFUNC = bio_3dn_agg_combine,
+    FINALFUNC = bio_3dn_agg_ffunc,
+    PARALLEL = SAFE
+);
+
+CREATE SCHEMA IF NOT EXISTS alpha3dn;
+
+CREATE OR REPLACE FUNCTION alpha3dn.landmarks()
+RETURNS SETOF bio_3dn_landmarks
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_3dn_landmarks ORDER BY landmark_id;
+$$;
+
+CREATE OR REPLACE FUNCTION alpha3dn.explain(sym text)
+RETURNS bio_3dn_landmarks
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_3dn_landmarks WHERE symbol = upper(left(sym, 1))::char(1) LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION alpha3dn.compare(a Bio3DnSketch, b Bio3DnSketch)
+RETURNS TABLE(shared_bits integer, cosine_64hot real, tanimoto_64hot real, hamming_dist integer, is_fold_match boolean)
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_3dn_sketch_similarity(a, b);
+$$;
+
+CREATE OR REPLACE FUNCTION alpha3dn.dual_score(s3di_a bytea, s3dn_a Bio3DnSketch, s3di_b bytea, s3dn_b Bio3DnSketch)
+RETURNS TABLE(sim_3di real, sim_3dn real, fused_score real, alpha_agreement real, is_twilight_homolog boolean)
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_dual_alphabet_score(s3di_a, s3dn_a, s3di_b, s3dn_b, 0.55, 0.45);
+$$;
+"#,
+    name = "layer30_3dn_alphabet_catalog_and_dsl",
+    requires = [
+        Bio3DnSketch,
+        Bio3DnAggState,
+        bio_3dn_agg_sfunc,
+        bio_3dn_agg_combine,
+        bio_3dn_agg_ffunc,
+        bio_3dn_compute_substitution_catalog,
+        bio_3dn_sketch_similarity,
+        bio_dual_alphabet_score
     ]
 );
 
@@ -27166,6 +28271,237 @@ $mgf$)
             "Bounded adaptive doubling must expand LIMIT past 22 Halorubrum paralogs, got {}",
             adaptive_lim.unwrap()
         );
+    }
+
+    #[pg_test]
+    fn test_layer30_sdot_enzref_parity_and_antisymmetry() {
+        use crate::{
+            bio_vec_int8_g128_encode, pgbio_f16_bits_to_f32, pgbio_simd_enzref_contrast_full,
+            pgbio_simd_enzref_contrast_g128, pgbio_simd_i8_group128_dot_norms,
+            pgbio_simd_i8_group128_triplet_dots, BIO_VEC_G128_DIM, BIO_VEC_G128_GROUPS,
+            BIO_VEC_G128_GROUP_SIZE,
+        };
+
+        let backend = Spi::get_one::<String>("SELECT bio_simd_i8_backend();")
+            .unwrap()
+            .unwrap();
+        assert!(!backend.is_empty());
+        #[cfg(target_arch = "aarch64")]
+        assert!(
+            backend == "aarch64_neon_sdot" || backend == "aarch64_neon_vmull_s8",
+            "unexpected aarch64 backend: {}",
+            backend
+        );
+
+        let e_raw: Vec<f32> = (0..BIO_VEC_G128_DIM)
+            .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) / 48.0)
+            .collect();
+        let r_raw: Vec<f32> = (0..BIO_VEC_G128_DIM)
+            .map(|i| (((i * 53 + 29) % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let p_raw: Vec<f32> = (0..BIO_VEC_G128_DIM)
+            .map(|i| (((i * 71 + 7) % 89) as f32 - 44.0) / 36.0)
+            .collect();
+
+        let eq = bio_vec_int8_g128_encode(e_raw);
+        let rq = bio_vec_int8_g128_encode(r_raw);
+        let pq = bio_vec_int8_g128_encode(p_raw);
+
+        // Verify triplet kernel matches dot_norms kernel identically per group
+        let (ee, rr, pp, er, ep, rp) = pgbio_simd_i8_group128_triplet_dots(
+            &eq.quants[..128],
+            &rq.quants[..128],
+            &pq.quants[..128],
+        );
+        let (er2, ee2, rr2) =
+            pgbio_simd_i8_group128_dot_norms(&eq.quants[..128], &rq.quants[..128]);
+        assert_eq!((er, ee, rr), (er2, ee2, rr2));
+        let (ep2, _, pp2) =
+            pgbio_simd_i8_group128_dot_norms(&eq.quants[..128], &pq.quants[..128]);
+        assert_eq!((ep, pp), (ep2, pp2));
+        let (rp2, _, _) =
+            pgbio_simd_i8_group128_dot_norms(&rq.quants[..128], &pq.quants[..128]);
+        assert_eq!(rp, rp2);
+
+        // Compare zero-dequant algebraic kernel against exact dequantized f32 reference
+        let (dot_fast, nr_fast, np_fast, nc_fast) = pgbio_simd_enzref_contrast_g128(&eq, &rq, &pq);
+        let (mut dot_ref, mut nr_ref, mut np_ref, mut nc_ref) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for g in 0..BIO_VEC_G128_GROUPS {
+            let se = pgbio_f16_bits_to_f32(eq.scales_f16[g]);
+            let sr = pgbio_f16_bits_to_f32(rq.scales_f16[g]);
+            let sp = pgbio_f16_bits_to_f32(pq.scales_f16[g]);
+            let base = g * BIO_VEC_G128_GROUP_SIZE;
+            let ef: Vec<f32> = (0..BIO_VEC_G128_GROUP_SIZE).map(|j| eq.quants[base + j] as f32 * se).collect();
+            let rf: Vec<f32> = (0..BIO_VEC_G128_GROUP_SIZE).map(|j| rq.quants[base + j] as f32 * sr).collect();
+            let pf: Vec<f32> = (0..BIO_VEC_G128_GROUP_SIZE).map(|j| pq.quants[base + j] as f32 * sp).collect();
+            let (dg, nrg, npg, ncg) = pgbio_simd_enzref_contrast_full(&ef, &rf, &pf, BIO_VEC_G128_GROUP_SIZE);
+            dot_ref += dg;
+            nr_ref += nrg;
+            np_ref += npg;
+            nc_ref += ncg;
+        }
+        assert!((dot_fast - dot_ref).abs() < 1e-2, "dot mismatch: {} vs {}", dot_fast, dot_ref);
+        assert!((nr_fast - nr_ref).abs() < 1e-2, "nr mismatch: {} vs {}", nr_fast, nr_ref);
+        assert!((np_fast - np_ref).abs() < 1e-2, "np mismatch: {} vs {}", np_fast, np_ref);
+        assert!((nc_fast - nc_ref).abs() < 1e-2, "nc mismatch: {} vs {}", nc_fast, nc_ref);
+
+        // SQL antisymmetry & zero-alloc bio_chunk_sketch_g128 parity
+        let (fwd, rev, same_bits) = Spi::get_three::<f32, f32, bool>(
+            "WITH v AS (
+                SELECT
+                    bio_vec_int8_g128_encode(ARRAY(SELECT ((((i*37+11)%97)::float4 - 48.0)/48.0)::float4 FROM generate_series(0,1279) i)) AS e,
+                    bio_vec_int8_g128_encode(ARRAY(SELECT ((((i*53+29)%101)::float4 - 50.0)/50.0)::float4 FROM generate_series(0,1279) i)) AS r,
+                    bio_vec_int8_g128_encode(ARRAY(SELECT ((((i*71+7)%89)::float4 - 44.0)/36.0)::float4 FROM generate_series(0,1279) i)) AS p
+            )
+            SELECT
+                bio_enzref_flux_rank_g128(e, r, p),
+                bio_enzref_flux_rank_g128(e, p, r),
+                (bio_chunk_sketch_g128(7, 10, 90, e) <-> bio_chunk_sketch(7, 10, 90, bio_vec_int8_g128_decode(e))) = 0.0
+            FROM v;",
+        )
+        .unwrap();
+        let fwd_v = fwd.unwrap();
+        let rev_v = rev.unwrap();
+        assert!((fwd_v + rev_v).abs() < 1e-6, "exact antisymmetry failed: {} vs {}", fwd_v, rev_v);
+        assert!(same_bits.unwrap(), "zero-alloc bio_chunk_sketch_g128 must match decode path");
+    }
+
+    #[pg_test]
+    fn test_layer30_3dn_se3_invariance_and_catalog() {
+        // Verify official catalogs
+        let (n_params, n_lm, n_sub) = Spi::get_three::<i64, i64, i64>(
+            "SELECT (SELECT count(*) FROM bio_3dn_params),
+                    (SELECT count(*) FROM bio_3dn_landmarks),
+                    (SELECT count(*) FROM bio_3dn_substitution_matrix);",
+        )
+        .unwrap();
+        assert_eq!(n_params.unwrap(), 2);
+        assert_eq!(n_lm.unwrap(), 20);
+        assert_eq!(n_sub.unwrap(), 400);
+
+        let asym = Spi::get_one::<i64>(
+            "SELECT count(*) FROM bio_3dn_substitution_matrix a
+             JOIN bio_3dn_substitution_matrix b ON a.sym_a = b.sym_b AND a.sym_b = b.sym_a
+             WHERE abs(a.score - b.score) > 1e-5;",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(asym, 0, "bio_3dn_substitution_matrix must be symmetric");
+
+        // SE(3) invariance: rotate 24-residue helix/sheet backbone by arbitrary R + translation t
+        let (seq_a, seq_b, jac_diff, col_bytes, self_dist): (String, String, f32, i32, f32) =
+            Spi::connect(|client| {
+                let row = client
+                    .select(
+                        "WITH coords AS (
+                            SELECT
+                                ARRAY(SELECT i FROM generate_series(1, 24) i) AS res,
+                                ARRAY(SELECT (2.3 * cos(i * 1.74) + (i / 8) * 5.2)::real FROM generate_series(1, 24) i) AS xs,
+                                ARRAY(SELECT (2.3 * sin(i * 1.74) + ((i % 12) * 0.4))::real FROM generate_series(1, 24) i) AS ys,
+                                ARRAY(SELECT (1.5 * i - (i / 12) * 14.0)::real FROM generate_series(1, 24) i) AS zs,
+                                ARRAY(SELECT (CASE WHEN i <= 10 THEN 1 WHEN i <= 20 THEN 2 ELSE 0 END)::smallint FROM generate_series(1, 24) i) AS ss
+                        ),
+                        enc1 AS (
+                            SELECT e.* FROM coords c, LATERAL bio_3dn_encode_coords(c.res, c.xs, c.ys, c.zs, c.ss, 15.0, 5) e
+                        ),
+                        rot AS (
+                            SELECT res, ss,
+                                ARRAY(SELECT ( 0.36*xs[k] - 0.80*ys[k] + 0.48*zs[k] + 42.5)::real FROM generate_series(1, 24) k) AS xs,
+                                ARRAY(SELECT ( 0.48*xs[k] + 0.60*ys[k] + 0.64*zs[k] - 18.3)::real FROM generate_series(1, 24) k) AS ys,
+                                ARRAY(SELECT (-0.80*xs[k] + 0.00*ys[k] + 0.60*zs[k] + 107.1)::real FROM generate_series(1, 24) k) AS zs
+                            FROM coords
+                        ),
+                        enc2 AS (
+                            SELECT e.* FROM rot r, LATERAL bio_3dn_encode_coords(r.res, r.xs, r.ys, r.zs, r.ss, 15.0, 5) e
+                        )
+                        SELECT e1.seq_3dn, e2.seq_3dn, abs(e1.mean_jaccard - e2.mean_jaccard),
+                               pg_column_size(e1.sketch_3dn), (e1.sketch_3dn <#> e2.sketch_3dn)
+                        FROM enc1 e1, enc2 e2;",
+                        None,
+                        &[],
+                    )
+                    .unwrap()
+                    .first();
+                (
+                    row.get::<String>(1).unwrap().unwrap(),
+                    row.get::<String>(2).unwrap().unwrap(),
+                    row.get::<f32>(3).unwrap().unwrap(),
+                    row.get::<i32>(4).unwrap().unwrap(),
+                    row.get::<f32>(5).unwrap().unwrap(),
+                )
+            });
+        assert_eq!(seq_a, seq_b, "3Dn must be SE(3)-invariant");
+        assert!(
+            jac_diff < 1e-4,
+            "mean_jaccard must be SE(3)-invariant (diff = {}, seq_a = {}, seq_b = {})",
+            jac_diff,
+            seq_a,
+            seq_b
+        );
+        assert!(col_bytes < 512, "Bio3DnSketch must remain inline (<512 B, zero TOAST)");
+        assert!(self_dist.abs() < 1e-6);
+
+        // DSL explain & weighted Jaccard checks
+        let label = Spi::get_one::<String>("SELECT packing_label FROM alpha3dn.explain('g');")
+            .unwrap()
+            .unwrap();
+        assert!(label.contains("beta-Sandwich"));
+
+        let (wj_same, wj_disjoint) = Spi::get_two::<f32, f32>(
+            "SELECT bio_3dn_weighted_jaccard(ARRAY[1,2,3]::real[], ARRAY[1,2,3]::real[]),
+                    bio_3dn_weighted_jaccard(ARRAY[1,0,2]::real[], ARRAY[0,3,0]::real[]);",
+        )
+        .unwrap();
+        assert!((wj_same.unwrap() - 1.0).abs() < 1e-6);
+        assert!(wj_disjoint.unwrap().abs() < 1e-6);
+    }
+
+    #[pg_test]
+    fn test_layer30_3dn_agg_dual_alphabet_and_alignment() {
+        // Order-independent streaming aggregate (`bio_3dn_sketch_agg`)
+        let (agg_dist, align_ab, align_ba, align_diff): (f32, f32, f32, f32) =
+            Spi::connect(|client| {
+                let row = client
+                    .select(
+                        "WITH seq AS (
+                            SELECT i, substr('BBCDDEEGGHHIJJKKLLMM', i, 1) AS s FROM generate_series(1, 20) i
+                        ),
+                        s_asc AS (SELECT bio_3dn_sketch_agg(i, s) AS sk FROM (SELECT * FROM seq ORDER BY i ASC) t),
+                        s_desc AS (SELECT bio_3dn_sketch_agg(i, s) AS sk FROM (SELECT * FROM seq ORDER BY i DESC) t)
+                        SELECT (a.sk <#> d.sk),
+                               bio_3dn_align_score('BBCCDDEEFF', 'BBCCDDEEGG'),
+                               bio_3dn_align_score('BBCCDDEEGG', 'BBCCDDEEFF'),
+                               bio_3dn_align_score('BBBBBBBBBB', 'AAAAAAAAAA')
+                        FROM s_asc a, s_desc d;",
+                        None,
+                        &[],
+                    )
+                    .unwrap()
+                    .first();
+                (
+                    row.get::<f32>(1).unwrap().unwrap(),
+                    row.get::<f32>(2).unwrap().unwrap(),
+                    row.get::<f32>(3).unwrap().unwrap(),
+                    row.get::<f32>(4).unwrap().unwrap(),
+                )
+            });
+        assert!(agg_dist.abs() < 1e-6, "bio_3dn_sketch_agg must be row-order invariant");
+        assert!((align_ab - align_ba).abs() < 1e-5, "alignment must be symmetric");
+        assert!(align_ab > align_diff, "similar packing must outscore opposite packing");
+
+        // Dual 3Di + 3Dn fusion check
+        let (fused, agree, ok) = Spi::get_three::<f32, f32, bool>(
+            "WITH p AS (
+                SELECT bio_encode_3di_flex_profile('MKTVRQERLKSIVRILERSKEPVSGAQ') AS fp,
+                       bio_3dn_sketch_from_seq('BBCDDEEGGHHIJJKKLLMM') AS s3dn
+            )
+            SELECT fused_score, alpha_agreement, is_twilight_homolog
+            FROM p, LATERAL alpha3dn.dual_score(fp, s3dn, fp, s3dn);",
+        )
+        .unwrap();
+        assert!((fused.unwrap() - 1.0).abs() < 1e-5);
+        assert!((agree.unwrap() - 1.0).abs() < 1e-5);
+        assert!(ok.unwrap());
     }
 }
 
