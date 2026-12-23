@@ -3,6 +3,13 @@
 All notable changes to `pg_bio` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.31.0] - 2026-12-23
+
+### Added
+- **Layer 31 — PG 19 Elastic AIO `ReadStream` Prefetcher:** `bio_readstream_prefetch_blocks`, `bio_readstream_benchmark_mode`, and `bio_readstream_rerank_halfvec_tids` (`READ_STREAM_FULL | READ_STREAM_USE_BATCHING`, `100.0%` exact Top-10 `halfvec` recall in `1.55 ms` / 500 TIDs, `2.3e-7` max error).
+- **Layer 31 — `ECIFP` 3D Protein–Ligand Interaction Fingerprints (`bioRxiv 2026.04.17.719144`):** 15-subtype Arpeggio catalog (`bio_arpeggio_interaction_rules`, `bio_ecifp_params`), inline `165.8 B` 1024-bit `BioEcifp` (`<%>` Tanimoto distance at `2.14M` pairs/s), `bio_classify_arpeggio_contact`, `bio_ecifp_encode_contacts`, parallel-safe `bio_ecifp_agg`, `bio_ecifp_similarity`, and `ecifp.*` DSL.
+- **Upgrade migration:** `sql/pg_bio--0.30.0--0.31.0.sql` generated via `scripts/bump_version.py 0.31.0`.
+
 ## [0.30.0] - 2026-12-22
 
 ### Added

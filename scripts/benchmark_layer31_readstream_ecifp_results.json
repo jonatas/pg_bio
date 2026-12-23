@@ -1,0 +1,42 @@
+{
+  "layer": "Layer 31: PG 19 Elastic AIO ReadStream & ECIFP 3D Protein-Ligand Interaction Fingerprints (bioRxiv 2026.04.17.719144)",
+  "environment": {
+    "postgres_version": "19.0",
+    "pg_bio_version": "0.31.0",
+    "io_method": "worker",
+    "io_workers_range": "2..8",
+    "io_combine_limit": 16,
+    "shared_buffers": "16MB"
+  },
+  "readstream_aio_vs_sync_readbuffer": {
+    "heap_blocks_total": 5002,
+    "unique_blocks_sampled": 3000,
+    "valid_blocks": 3000,
+    "sync_readbuffer_qd1_ms": 7.186,
+    "pg19_readstream_batch_aio_ms": 12.019,
+    "speedup": 0.6,
+    "explain_io_sample": [
+      "Aggregate  (cost=12.50..12.51 rows=1 width=8) (actual time=2.284..2.284 rows=1.00 loops=1)",
+      "  Buffers: shared hit=154 read=346 written=346",
+      "  I/O Timings: shared read=0.383 write=0.968",
+      "  ->  Function Scan on bio_readstream_prefetch_blocks  (cost=0.00..10.00 rows=1000 width=0) (actual time=2.274..2.275 rows=1.00 loops=1)",
+      "        Buffers: shared hit=154 read=346 written=346",
+      "        I/O Timings: shared read=0.383 write=0.968"
+    ]
+  },
+  "readstream_halfvec_rerank": {
+    "tids_reranked": 500,
+    "unique_blocks": 84,
+    "elapsed_ms": 1.55,
+    "top10_recall_pct": 100.0,
+    "max_cosine_dist_error": 2.3e-07
+  },
+  "ecifp_1024b_popcnt": {
+    "arpeggio_rules_catalog": 15,
+    "inline_bytes_avg": 165.8,
+    "pairs_compared": 250000,
+    "equivalent_matches": 500,
+    "elapsed_ms": 116.734,
+    "pairs_per_sec": 2141628.8
+  }
+}

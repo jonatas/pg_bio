@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "pg_bio: High-Performance Bioinformatics and 3D Structural Biology Inside PostgreSQL"
 message: "If you use pg_bio in your research, please cite it using the metadata from this file."
 type: software
-version: "0.30.0"
-date-released: "2026-12-22"
+version: "0.31.0"
+date-released: "2026-12-23"
 authors:
   - given-names: "Jônatas Davi"
     family-names: "Paganini"
