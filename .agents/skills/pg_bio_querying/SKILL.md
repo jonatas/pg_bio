@@ -46,4 +46,4 @@ FROM protein_attention_maps;
 ```
 
 ## Testing
-Always run queries using standard `psql` connected to the `pgrx` instance (e.g., via `cargo pgrx run pg18` or `psycopg` scripts).
+Always run queries using standard `psql` connected to the `pgrx` instance (e.g., via `cargo pgrx run pg19` or `psycopg` scripts).

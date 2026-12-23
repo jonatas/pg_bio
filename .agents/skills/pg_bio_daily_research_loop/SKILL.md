@@ -85,7 +85,7 @@ Rank candidate ideas by:
 * **Scientific Impact**: Does it eliminate wet-lab or discovery false positives (e.g., dead binders, split hydrophobic cores, steric clashes, anisotropic embeddings)?
 * **Systems Advantage ("Compute to the Data")**: Can it run in compiled Rust + hardware SIMD (`NEON` / `AVX2`) or native PostgreSQL index access methods (GiST, PRISM, 16-byte register Fastscan, inline `BioVecInt8G128` varlena) inside shared buffers?
 * **Production SQL-First & Scientist DSL Design**: Never build monolithic RPC functions that parse raw `pdb_text` strings or hide chemical `WHERE` rules inside Rust. Separate hot `< 2,000 B` inline columns from cold `STORAGE EXTERNAL` structured metadata, store empirical parameters/fixtures in official `pg_bio` extension catalog tables, and pair `#[pg_aggregate]` primitives with composable Scientist DSL helpers (e.g., `shell.water()`, `(s).without(shell.water()).cone()`).
-* **Theory Proof**: Write a small deterministic unit test inside `#[cfg(any(test, feature = "pg_test"))]` (using SQL `VALUES` or official catalog reference fixtures—not raw 80-column PDB blobs!) and run `cargo pgrx test pg18 <test_name>` to prove the mathematical invariant (e.g., exact antisymmetry, unit L2 norm, zero TOAST size, or recall gain).
+* **Theory Proof**: Write a small deterministic unit test inside `#[cfg(any(test, feature = "pg_test"))]` (using SQL `VALUES` or official catalog reference fixtures—not raw 80-column PDB blobs!) and run `cargo pgrx test pg19 <test_name>` to prove the mathematical invariant (e.g., exact antisymmetry, unit L2 norm, zero TOAST size, or recall gain).
 
 ### Stage 4: Isolated Git Worktree Implementation (`pg_bio_feature_implementation`)
 Never pollute `main` with experimental code. Create or use an isolated git worktree under `/Users/jonatas/code/pg_bio/.worktrees/<slug>`:
@@ -94,7 +94,7 @@ git -C /Users/jonatas/code/pg_bio worktree add .worktrees/<slug> -b feat/<branch
 ```
 Follow the 5 phases of [`pg_bio_feature_implementation`](../pg_bio_feature_implementation/SKILL.md):
 1. **Rust Implementation (`src/lib.rs`)**: Single-threaded, panic-safe, SIMD-accelerated `#[pg_extern(immutable, parallel_safe)]` functions.
-2. **Unit & Regression Testing**: `cargo pgrx test pg18`.
+2. **Unit & Regression Testing**: `cargo pgrx test pg19`.
 3. **Performance Benchmarking (`scripts/benchmark_<slug>.py`)**: Benchmark both in-engine (`pgrx`) and against real data in `bio_demo` (`localhost:28818`), comparing latency/throughput/accuracy against Python baselines.
 4. **Python SDK & Docs (`pgbio-py/` & `docs/<NN>_<slug>.md` & `README.md`)**: Update `pgbio-py/pgbio/client.py`, add a numbered deep-dive doc in `docs/`, and update `README.md`.
 5. **Executed Jupyter Notebook (`experiments/<NN>_<slug>.ipynb`)**: Execute via `uv run jupyter nbconvert --to notebook --execute --inplace experiments/<NN>_<slug>.ipynb`.
@@ -106,7 +106,7 @@ When the theory test passes and benchmarks show clear scientific and systems gai
    * Mathematical & biological problem statement with paper citations.
    * SQL signatures and architecture details.
    * Full Markdown benchmark tables (latency, throughput, recall/accuracy, TOAST/disk size).
-   * Verification checklist (`cargo pgrx test pg18`, `bio_demo` query validation, executed `.ipynb`).
+   * Verification checklist (`cargo pgrx test pg19`, `bio_demo` query validation, executed `.ipynb`).
 3. Update the attempt status in `pg_bio_research_attempts` to `'PR_Opened'` (or `'Merged'` once merged).
 
 ### Stage 6: Companion Blog Post on `../ideia.me` (`pg_bio_blog_writer` & `postgres-rust-series-writer`)

@@ -1,6 +1,6 @@
 [package]
 name = "pg_bio"
-version = "0.0.0"
+version = "0.30.0"
 edition = "2021"
 license = "PostgreSQL"
 description = "Bioinformatics primitives for PostgreSQL"
@@ -10,21 +10,15 @@ repository = "https://github.com/jonatas/pg_bio"
 crate-type = ["cdylib", "lib"]
 
 [features]
-default = ["pg18"]
-pg15 = ["pgrx/pg15", "pgrx-tests/pg15" ]
-pg16 = ["pgrx/pg16", "pgrx-tests/pg16" ]
-pg17 = ["pgrx/pg17", "pgrx-tests/pg17" ]
-pg18 = ["pgrx/pg18", "pgrx-tests/pg18" ]
+default = ["pg19"]
 pg19 = ["pgrx/pg19", "pgrx-tests/pg19" ]
 pg_test = []
 
 [dependencies]
 bio = "4.0.1"
 noodles = { version = "0.116.0", features = ["vcf", "bgzf", "core"] }
-noodles-bgzf = "0.51.0"
 pdbtbx = "0.12.0"
 pgrx = "=0.20.1"
-purr = "0.9.0"
 regex = "1.13.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

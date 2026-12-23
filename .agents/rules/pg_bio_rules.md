@@ -13,7 +13,7 @@ trigger: always_on
 ## 2. pgrx Extension Development
 - All PostgreSQL extension code is written in Rust using the `pgrx` framework.
 - For every new Postgres type or `#[pg_extern]` function created in `src/lib.rs`, you MUST write a corresponding unit test inside the `#[cfg(any(test, feature = "pg_test"))]` schema block.
-- Tests must be executable via `cargo pgrx test pg18`.
+- Tests must be executable via `cargo pgrx test pg19`.
 
 ## 3. Architecture Context
 - `pg_bio` is designed for high-performance bioinformatics inside the database.

@@ -23894,8 +23894,6 @@ struct Bio3DnLandmarkSpec {
     symbol: char,
     label: &'static str,
     dominant_ss: &'static str,
-    #[allow(dead_code)]
-    mean_radius_a: f32,
     mean_neighbors: f32,
     radial_weights: [f32; BIO_3DN_N_RADIAL],
     ss_weights: [f32; BIO_3DN_N_SS],
@@ -23904,26 +23902,26 @@ struct Bio3DnLandmarkSpec {
 }
 
 const BIO_3DN_LANDMARK_SPECS: [Bio3DnLandmarkSpec; BIO_3DN_N_LANDMARKS] = [
-    Bio3DnLandmarkSpec { symbol: 'A', label: "Solvent-Exposed Coil / Terminus",        dominant_ss: "Coil",       mean_radius_a: 13.2, mean_neighbors: 1.0,  radial_weights: [0.00, 0.05, 0.15, 0.30, 0.50], ss_weights: [0.75, 0.10, 0.05, 0.10], polar_weights: [0.20, 0.20, 0.20, 0.20, 0.20], azimuth_mode: 0 },
-    Bio3DnLandmarkSpec { symbol: 'B', label: "Deep Buried alpha-Helix Core",           dominant_ss: "Helix",      mean_radius_a: 9.4,  mean_neighbors: 26.0, radial_weights: [0.06, 0.24, 0.30, 0.24, 0.16], ss_weights: [0.10, 0.80, 0.05, 0.05], polar_weights: [0.16, 0.22, 0.24, 0.22, 0.16], azimuth_mode: 0 },
-    Bio3DnLandmarkSpec { symbol: 'C', label: "Parallel alpha-Helix Bundle Wall",       dominant_ss: "Helix",      mean_radius_a: 10.6, mean_neighbors: 18.0, radial_weights: [0.04, 0.16, 0.28, 0.28, 0.24], ss_weights: [0.12, 0.76, 0.07, 0.05], polar_weights: [0.08, 0.20, 0.44, 0.20, 0.08], azimuth_mode: 1 },
-    Bio3DnLandmarkSpec { symbol: 'D', label: "Antiparallel alpha-Helix Interface",     dominant_ss: "Helix",      mean_radius_a: 10.1, mean_neighbors: 20.0, radial_weights: [0.05, 0.20, 0.32, 0.25, 0.18], ss_weights: [0.12, 0.75, 0.06, 0.07], polar_weights: [0.10, 0.25, 0.30, 0.25, 0.10], azimuth_mode: 2 },
-    Bio3DnLandmarkSpec { symbol: 'E', label: "Surface Amphipathic alpha-Helix Rim",    dominant_ss: "Helix",      mean_radius_a: 11.4, mean_neighbors: 11.0, radial_weights: [0.03, 0.12, 0.25, 0.32, 0.28], ss_weights: [0.22, 0.64, 0.08, 0.06], polar_weights: [0.05, 0.15, 0.35, 0.30, 0.15], azimuth_mode: 1 },
-    Bio3DnLandmarkSpec { symbol: 'F', label: "Capped alpha-Helix N/C Junction",        dominant_ss: "Helix/Coil", mean_radius_a: 10.8, mean_neighbors: 15.0, radial_weights: [0.04, 0.18, 0.28, 0.28, 0.22], ss_weights: [0.34, 0.50, 0.06, 0.10], polar_weights: [0.32, 0.26, 0.18, 0.14, 0.10], azimuth_mode: 1 },
-    Bio3DnLandmarkSpec { symbol: 'G', label: "Deep Buried beta-Sandwich Core",         dominant_ss: "Sheet",      mean_radius_a: 9.2,  mean_neighbors: 28.0, radial_weights: [0.08, 0.26, 0.30, 0.22, 0.14], ss_weights: [0.10, 0.06, 0.78, 0.06], polar_weights: [0.16, 0.22, 0.24, 0.22, 0.16], azimuth_mode: 0 },
-    Bio3DnLandmarkSpec { symbol: 'H', label: "Antiparallel beta-Sheet Packing Face",   dominant_ss: "Sheet",      mean_radius_a: 9.8,  mean_neighbors: 21.0, radial_weights: [0.12, 0.28, 0.26, 0.20, 0.14], ss_weights: [0.12, 0.06, 0.76, 0.06], polar_weights: [0.08, 0.18, 0.48, 0.18, 0.08], azimuth_mode: 2 },
-    Bio3DnLandmarkSpec { symbol: 'I', label: "Parallel beta-Sheet Flank",              dominant_ss: "Sheet",      mean_radius_a: 10.5, mean_neighbors: 19.0, radial_weights: [0.06, 0.20, 0.30, 0.26, 0.18], ss_weights: [0.14, 0.10, 0.70, 0.06], polar_weights: [0.12, 0.24, 0.28, 0.24, 0.12], azimuth_mode: 3 },
-    Bio3DnLandmarkSpec { symbol: 'J', label: "Exposed beta-Strand Edge",               dominant_ss: "Sheet",      mean_radius_a: 11.2, mean_neighbors: 11.0, radial_weights: [0.06, 0.16, 0.26, 0.28, 0.24], ss_weights: [0.22, 0.08, 0.62, 0.08], polar_weights: [0.08, 0.18, 0.36, 0.26, 0.12], azimuth_mode: 1 },
-    Bio3DnLandmarkSpec { symbol: 'K', label: "TIM-Barrel alpha/beta Core Interface",   dominant_ss: "Mixed",      mean_radius_a: 9.6,  mean_neighbors: 25.0, radial_weights: [0.06, 0.24, 0.30, 0.24, 0.16], ss_weights: [0.14, 0.42, 0.38, 0.06], polar_weights: [0.16, 0.22, 0.24, 0.22, 0.16], azimuth_mode: 0 },
-    Bio3DnLandmarkSpec { symbol: 'L', label: "Rossmann alpha/beta Pocket Wall",        dominant_ss: "Mixed",      mean_radius_a: 10.4, mean_neighbors: 20.0, radial_weights: [0.05, 0.19, 0.30, 0.26, 0.20], ss_weights: [0.18, 0.34, 0.40, 0.08], polar_weights: [0.10, 0.20, 0.38, 0.22, 0.10], azimuth_mode: 2 },
-    Bio3DnLandmarkSpec { symbol: 'M', label: "Mixed alpha/beta Allosteric Hinge",      dominant_ss: "Mixed",      mean_radius_a: 11.0, mean_neighbors: 16.0, radial_weights: [0.03, 0.14, 0.26, 0.32, 0.25], ss_weights: [0.30, 0.30, 0.30, 0.10], polar_weights: [0.14, 0.22, 0.28, 0.22, 0.14], azimuth_mode: 3 },
-    Bio3DnLandmarkSpec { symbol: 'N', label: "Buried Coil / Active-Site Nest",         dominant_ss: "Coil",       mean_radius_a: 9.9,  mean_neighbors: 21.0, radial_weights: [0.06, 0.22, 0.28, 0.26, 0.18], ss_weights: [0.62, 0.16, 0.14, 0.08], polar_weights: [0.18, 0.21, 0.22, 0.21, 0.18], azimuth_mode: 0 },
-    Bio3DnLandmarkSpec { symbol: 'O', label: "Left-Handed Helix / Tight Turn Pocket",  dominant_ss: "Turn",       mean_radius_a: 10.0, mean_neighbors: 17.0, radial_weights: [0.10, 0.24, 0.26, 0.22, 0.18], ss_weights: [0.24, 0.14, 0.12, 0.50], polar_weights: [0.12, 0.24, 0.28, 0.24, 0.12], azimuth_mode: 2 },
-    Bio3DnLandmarkSpec { symbol: 'P', label: "Helix-Turn-Helix Groove Face",           dominant_ss: "Helix/Turn", mean_radius_a: 10.9, mean_neighbors: 14.0, radial_weights: [0.05, 0.18, 0.27, 0.28, 0.22], ss_weights: [0.18, 0.44, 0.06, 0.32], polar_weights: [0.10, 0.16, 0.28, 0.28, 0.18], azimuth_mode: 1 },
-    Bio3DnLandmarkSpec { symbol: 'Q', label: "Sparse Surface alpha-Helix Tip",         dominant_ss: "Helix",      mean_radius_a: 12.6, mean_neighbors: 6.0,  radial_weights: [0.01, 0.06, 0.18, 0.34, 0.41], ss_weights: [0.22, 0.62, 0.08, 0.08], polar_weights: [0.10, 0.18, 0.28, 0.24, 0.20], azimuth_mode: 1 },
-    Bio3DnLandmarkSpec { symbol: 'R', label: "Sparse Surface beta-Hairpin Tip",        dominant_ss: "Sheet",      mean_radius_a: 12.4, mean_neighbors: 6.5,  radial_weights: [0.02, 0.08, 0.20, 0.32, 0.38], ss_weights: [0.22, 0.08, 0.58, 0.12], polar_weights: [0.12, 0.18, 0.26, 0.24, 0.20], azimuth_mode: 2 },
-    Bio3DnLandmarkSpec { symbol: 'S', label: "Outer-Shell Crowded Packing Rim",        dominant_ss: "Mixed",      mean_radius_a: 12.2, mean_neighbors: 22.0, radial_weights: [0.01, 0.06, 0.16, 0.34, 0.43], ss_weights: [0.26, 0.34, 0.30, 0.10], polar_weights: [0.18, 0.21, 0.22, 0.21, 0.18], azimuth_mode: 0 },
-    Bio3DnLandmarkSpec { symbol: 'T', label: "Exposed Flexible Turn / Loop",           dominant_ss: "Coil/Turn",  mean_radius_a: 12.9, mean_neighbors: 4.0,  radial_weights: [0.01, 0.06, 0.16, 0.32, 0.45], ss_weights: [0.48, 0.10, 0.08, 0.34], polar_weights: [0.18, 0.20, 0.24, 0.20, 0.18], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'A', label: "Solvent-Exposed Coil / Terminus",        dominant_ss: "Coil",       mean_neighbors: 1.0,  radial_weights: [0.00, 0.05, 0.15, 0.30, 0.50], ss_weights: [0.75, 0.10, 0.05, 0.10], polar_weights: [0.20, 0.20, 0.20, 0.20, 0.20], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'B', label: "Deep Buried alpha-Helix Core",           dominant_ss: "Helix",      mean_neighbors: 26.0, radial_weights: [0.06, 0.24, 0.30, 0.24, 0.16], ss_weights: [0.10, 0.80, 0.05, 0.05], polar_weights: [0.16, 0.22, 0.24, 0.22, 0.16], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'C', label: "Parallel alpha-Helix Bundle Wall",       dominant_ss: "Helix",      mean_neighbors: 18.0, radial_weights: [0.04, 0.16, 0.28, 0.28, 0.24], ss_weights: [0.12, 0.76, 0.07, 0.05], polar_weights: [0.08, 0.20, 0.44, 0.20, 0.08], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'D', label: "Antiparallel alpha-Helix Interface",     dominant_ss: "Helix",      mean_neighbors: 20.0, radial_weights: [0.05, 0.20, 0.32, 0.25, 0.18], ss_weights: [0.12, 0.75, 0.06, 0.07], polar_weights: [0.10, 0.25, 0.30, 0.25, 0.10], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'E', label: "Surface Amphipathic alpha-Helix Rim",    dominant_ss: "Helix",      mean_neighbors: 11.0, radial_weights: [0.03, 0.12, 0.25, 0.32, 0.28], ss_weights: [0.22, 0.64, 0.08, 0.06], polar_weights: [0.05, 0.15, 0.35, 0.30, 0.15], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'F', label: "Capped alpha-Helix N/C Junction",        dominant_ss: "Helix/Coil", mean_neighbors: 15.0, radial_weights: [0.04, 0.18, 0.28, 0.28, 0.22], ss_weights: [0.34, 0.50, 0.06, 0.10], polar_weights: [0.32, 0.26, 0.18, 0.14, 0.10], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'G', label: "Deep Buried beta-Sandwich Core",         dominant_ss: "Sheet",      mean_neighbors: 28.0, radial_weights: [0.08, 0.26, 0.30, 0.22, 0.14], ss_weights: [0.10, 0.06, 0.78, 0.06], polar_weights: [0.16, 0.22, 0.24, 0.22, 0.16], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'H', label: "Antiparallel beta-Sheet Packing Face",   dominant_ss: "Sheet",      mean_neighbors: 21.0, radial_weights: [0.12, 0.28, 0.26, 0.20, 0.14], ss_weights: [0.12, 0.06, 0.76, 0.06], polar_weights: [0.08, 0.18, 0.48, 0.18, 0.08], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'I', label: "Parallel beta-Sheet Flank",              dominant_ss: "Sheet",      mean_neighbors: 19.0, radial_weights: [0.06, 0.20, 0.30, 0.26, 0.18], ss_weights: [0.14, 0.10, 0.70, 0.06], polar_weights: [0.12, 0.24, 0.28, 0.24, 0.12], azimuth_mode: 3 },
+    Bio3DnLandmarkSpec { symbol: 'J', label: "Exposed beta-Strand Edge",               dominant_ss: "Sheet",      mean_neighbors: 11.0, radial_weights: [0.06, 0.16, 0.26, 0.28, 0.24], ss_weights: [0.22, 0.08, 0.62, 0.08], polar_weights: [0.08, 0.18, 0.36, 0.26, 0.12], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'K', label: "TIM-Barrel alpha/beta Core Interface",   dominant_ss: "Mixed",      mean_neighbors: 25.0, radial_weights: [0.06, 0.24, 0.30, 0.24, 0.16], ss_weights: [0.14, 0.42, 0.38, 0.06], polar_weights: [0.16, 0.22, 0.24, 0.22, 0.16], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'L', label: "Rossmann alpha/beta Pocket Wall",        dominant_ss: "Mixed",      mean_neighbors: 20.0, radial_weights: [0.05, 0.19, 0.30, 0.26, 0.20], ss_weights: [0.18, 0.34, 0.40, 0.08], polar_weights: [0.10, 0.20, 0.38, 0.22, 0.10], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'M', label: "Mixed alpha/beta Allosteric Hinge",      dominant_ss: "Mixed",      mean_neighbors: 16.0, radial_weights: [0.03, 0.14, 0.26, 0.32, 0.25], ss_weights: [0.30, 0.30, 0.30, 0.10], polar_weights: [0.14, 0.22, 0.28, 0.22, 0.14], azimuth_mode: 3 },
+    Bio3DnLandmarkSpec { symbol: 'N', label: "Buried Coil / Active-Site Nest",         dominant_ss: "Coil",       mean_neighbors: 21.0, radial_weights: [0.06, 0.22, 0.28, 0.26, 0.18], ss_weights: [0.62, 0.16, 0.14, 0.08], polar_weights: [0.18, 0.21, 0.22, 0.21, 0.18], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'O', label: "Left-Handed Helix / Tight Turn Pocket",  dominant_ss: "Turn",       mean_neighbors: 17.0, radial_weights: [0.10, 0.24, 0.26, 0.22, 0.18], ss_weights: [0.24, 0.14, 0.12, 0.50], polar_weights: [0.12, 0.24, 0.28, 0.24, 0.12], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'P', label: "Helix-Turn-Helix Groove Face",           dominant_ss: "Helix/Turn", mean_neighbors: 14.0, radial_weights: [0.05, 0.18, 0.27, 0.28, 0.22], ss_weights: [0.18, 0.44, 0.06, 0.32], polar_weights: [0.10, 0.16, 0.28, 0.28, 0.18], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'Q', label: "Sparse Surface alpha-Helix Tip",         dominant_ss: "Helix",      mean_neighbors: 6.0,  radial_weights: [0.01, 0.06, 0.18, 0.34, 0.41], ss_weights: [0.22, 0.62, 0.08, 0.08], polar_weights: [0.10, 0.18, 0.28, 0.24, 0.20], azimuth_mode: 1 },
+    Bio3DnLandmarkSpec { symbol: 'R', label: "Sparse Surface beta-Hairpin Tip",        dominant_ss: "Sheet",      mean_neighbors: 6.5,  radial_weights: [0.02, 0.08, 0.20, 0.32, 0.38], ss_weights: [0.22, 0.08, 0.58, 0.12], polar_weights: [0.12, 0.18, 0.26, 0.24, 0.20], azimuth_mode: 2 },
+    Bio3DnLandmarkSpec { symbol: 'S', label: "Outer-Shell Crowded Packing Rim",        dominant_ss: "Mixed",      mean_neighbors: 22.0, radial_weights: [0.01, 0.06, 0.16, 0.34, 0.43], ss_weights: [0.26, 0.34, 0.30, 0.10], polar_weights: [0.18, 0.21, 0.22, 0.21, 0.18], azimuth_mode: 0 },
+    Bio3DnLandmarkSpec { symbol: 'T', label: "Exposed Flexible Turn / Loop",           dominant_ss: "Coil/Turn",  mean_neighbors: 4.0,  radial_weights: [0.01, 0.06, 0.16, 0.32, 0.45], ss_weights: [0.48, 0.10, 0.08, 0.34], polar_weights: [0.18, 0.20, 0.24, 0.20, 0.18], azimuth_mode: 0 },
 ];
 
 #[inline(always)]
@@ -24742,6 +24740,18 @@ $$;
         bio_dual_alphabet_score
     ]
 );
+
+/// Returns the compiled `pg_bio` extension semantic version (`CARGO_PKG_VERSION`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn pg_bio_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Returns the PostgreSQL major version compiled into this `pg_bio` build (`19`).
+#[pg_extern(immutable, parallel_safe)]
+pub fn pg_bio_pg_major() -> i32 {
+    pg_sys::PG_MAJORVERSION_NUM as i32
+}
 
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
@@ -28502,6 +28512,18 @@ $mgf$)
         assert!((fused.unwrap() - 1.0).abs() < 1e-5);
         assert!((agree.unwrap() - 1.0).abs() < 1e-5);
         assert!(ok.unwrap());
+    }
+
+    #[pg_test]
+    fn test_pg_bio_version_and_pg19() {
+        let ver = Spi::get_one::<String>("SELECT pg_bio_version();")
+            .unwrap()
+            .unwrap();
+        let pg_major = Spi::get_one::<i32>("SELECT pg_bio_pg_major();")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ver, env!("CARGO_PKG_VERSION"));
+        assert_eq!(pg_major, 19, "pg_bio targets PostgreSQL 19 exclusively");
     }
 }
 

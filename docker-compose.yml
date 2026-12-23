@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   pg_bio_db:
     build: .
@@ -11,7 +9,8 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - pg_bio_data:/var/lib/postgresql/data
+      # Official postgres:19 images store PGDATA under /var/lib/postgresql/19/docker
+      - pg_bio_data:/var/lib/postgresql
       - ./setup_pg_bio.sql:/docker-entrypoint-initdb.d/setup_pg_bio.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
