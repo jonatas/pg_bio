@@ -1,0 +1,35 @@
+{
+  "layer": "Layer 32: PROSUPPORT Plan-Time SMILES Folding, Composite GiST Tether Helpers & Foldseek-Interface (bioRxiv 2026.08.24.746585)",
+  "environment": {
+    "postgres_version": "19.0",
+    "prosupport_registered": true
+  },
+  "prosupport_smiles_folding": {
+    "rows_evaluated": 20000,
+    "explain_rewritten_to_prevec": true,
+    "folded_const_ms": 252.612,
+    "unfolded_dynamic_ms": 273.534,
+    "speedup": 1.08,
+    "parity_abs_diff": 0.0
+  },
+  "composite_gist_tether_index": {
+    "rows": 20000,
+    "uses_gist_index": true,
+    "elapsed_ms": 1.691,
+    "explain_sample": [
+      "Aggregate  (cost=172.25..172.26 rows=1 width=8) (actual time=0.794..0.795 rows=1.00 loops=1)",
+      "  Buffers: shared hit=254 read=4 dirtied=1 written=4",
+      "  ->  Bitmap Heap Scan on bench_tethers  (cost=21.01..171.10 rows=462 width=0) (actual time=0.294..0.783 rows=243.00 loops=1)",
+      "        Recheck Cond: ((int4range(l2_centroid, l2_centroid, '[]'::text) && '[7,8)'::int4range) AND (win_range >> '[10,20)'::int4range))",
+      "        Heap Blocks: exact=128"
+    ]
+  },
+  "foldseek_interface_3di": {
+    "cutoff_profiles_catalog": 3,
+    "inline_bytes_avg": 104.0,
+    "pairs_compared": 250000,
+    "matches_le_0_35": 180000,
+    "elapsed_ms": 82.44,
+    "pairs_per_sec": 3032502.4
+  }
+}
