@@ -25528,6 +25528,527 @@ $$;
     ]
 );
 
+// =====================================================================
+// Layer 32: `PROSUPPORT` Plan-Time SMILES Folding, GiST Tether Helpers &
+// `Foldseek-Interface` Discontinuous 3D PPI Linearization
+// (Strom et al., Steinegger/Luck, bioRxiv 2026.08.24.746585)
+//
+// Part A: Registers the FIRST `pg_proc.prosupport` planner support
+//         function in `pg_bio` (`SupportRequestSimplify`), folding
+//         constant `rxn_smiles` literals ONCE at plan time into
+//         pre-vectorized 1280-D `float4[]` constants (`O(1)` parses/query
+//         instead of `O(N)` per row), plus dependency-free GiST
+//         `int4range` tether gap helpers.
+// Part B: `Foldseek-Interface` N->C discontinuous PPI interface
+//         linearization into an inline zero-TOAST `BioInterface3Di`
+//         dual 128-bit 64-hot POPCNT sketch with exact chain-swap
+//         symmetry `(A, B) == (B, A)` (`<|>` operator), official catalog
+//         `bio_interface_cutoff_profiles`, parallel-safe streaming
+//         aggregate `bio_interface_3di_agg`, and Scientist DSL
+//         schema `interface3di.*`.
+// =====================================================================
+
+/// Scalar `IMMUTABLE PARALLEL SAFE` `EnzRef` forward flux rank from an enzyme embedding and reaction SMILES.
+/// Wired to `bio_enzref_flux_rank_smiles_support` (`pg_proc.prosupport`) so constant `rxn_smiles` literals
+/// are parsed and vectorized ONCE at plan time for 1280-D embeddings.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_enzref_flux_rank_smiles(enz_bg_vec: Vec<f32>, rxn_smiles: &str) -> f32 {
+    let (react_s, prod_s) = pgbio_split_reaction_roles_str(rxn_smiles);
+    let dim = if enz_bg_vec.is_empty() { 1024 } else { enz_bg_vec.len() };
+    let r_vec = pgbio_vectorize_reaction_side(&react_s, dim);
+    let p_vec = if prod_s.is_empty() {
+        r_vec.clone()
+    } else {
+        pgbio_vectorize_reaction_side(&prod_s, dim)
+    };
+    pgbio_enzref_kinetics_struct(&enz_bg_vec, &r_vec, &p_vec).forward_flux_score
+}
+
+/// Planner-rewritten target for `bio_enzref_flux_rank_smiles_support`: uses pre-vectorized
+/// constant `(r_vec, p_vec)` when `enz_bg_vec.len() == prevec_dim`, falling back gracefully
+/// for any other dimension so results are 100% mathematically identical across all dimensions.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_enzref_flux_rank_prevec_checked(
+    enz_bg_vec: Vec<f32>,
+    rxn_smiles: &str,
+    prevec_dim: i32,
+    reactant_vec: Vec<f32>,
+    product_vec: Vec<f32>,
+) -> f32 {
+    if enz_bg_vec.len() == (prevec_dim.max(0) as usize)
+        && reactant_vec.len() == enz_bg_vec.len()
+        && product_vec.len() == enz_bg_vec.len()
+    {
+        return pgbio_enzref_kinetics_struct(&enz_bg_vec, &reactant_vec, &product_vec)
+            .forward_flux_score;
+    }
+    bio_enzref_flux_rank_smiles(enz_bg_vec, rxn_smiles)
+}
+
+unsafe fn pgbio_make_float4_array_const(vals: &[f32]) -> *mut pg_sys::Const {
+    let mut datums: Vec<pg_sys::Datum> = Vec::with_capacity(vals.len());
+    for &v in vals {
+        datums.push(pg_sys::Float4GetDatum(v));
+    }
+    let arr = pg_sys::construct_array_builtin(
+        datums.as_mut_ptr(),
+        vals.len() as i32,
+        pg_sys::FLOAT4OID,
+    );
+    pg_sys::makeConst(
+        pg_sys::FLOAT4ARRAYOID,
+        -1,
+        pg_sys::InvalidOid,
+        -1,
+        pg_sys::Datum::from(arr as usize),
+        false,
+        false,
+    )
+}
+
+/// PostgreSQL Planner Support Function (`pg_proc.prosupport`) implementing `SupportRequestSimplify`
+/// for `bio_enzref_flux_rank_smiles(enz_bg_vec, rxn_smiles)`. Rewrites constant `rxn_smiles` calls to
+/// `bio_enzref_flux_rank_prevec_checked` with precomputed 1280-D `float4[]` constants at plan time.
+///
+/// NOTE: PostgreSQL requires support functions to return a C `NULL` pointer (`Datum(0)`) with
+/// `fcinfo->isnull = false`, NOT SQL `NULL` (`Option::None`).
+#[pg_extern(immutable)]
+pub fn bio_enzref_flux_rank_smiles_support(rawreq: pgrx::Internal) -> pgrx::Internal {
+    let no_op = || pgrx::Internal::from(Some(pg_sys::Datum::from(0usize)));
+    let Some(req_datum) = rawreq.unwrap() else {
+        return no_op();
+    };
+    let req_ptr = req_datum.cast_mut_ptr::<pg_sys::Node>();
+    if req_ptr.is_null() {
+        return no_op();
+    }
+    unsafe {
+        if (*req_ptr).type_ != pg_sys::NodeTag::T_SupportRequestSimplify {
+            return no_op();
+        }
+        let req = req_ptr as *mut pg_sys::SupportRequestSimplify;
+        let fcall = (*req).fcall;
+        if fcall.is_null() || (*fcall).args.is_null() {
+            return no_op();
+        }
+        let args = (*fcall).args;
+        if (*args).length != 2 {
+            return no_op();
+        }
+        let arg0 = (*(*args).elements.add(0)).ptr_value as *mut pg_sys::Node;
+        let arg1 = (*(*args).elements.add(1)).ptr_value as *mut pg_sys::Node;
+        if arg0.is_null() || arg1.is_null() || (*arg1).type_ != pg_sys::NodeTag::T_Const {
+            return no_op();
+        }
+        let c1 = arg1 as *mut pg_sys::Const;
+        if (*c1).constisnull || (*c1).consttype != pg_sys::TEXTOID {
+            return no_op();
+        }
+        let text_ptr = pg_sys::pg_detoast_datum_packed((*c1).constvalue.cast_mut_ptr());
+        let rxn_cstr = pg_sys::text_to_cstring(text_ptr.cast());
+        if rxn_cstr.is_null() {
+            return no_op();
+        }
+        let rxn_str = std::ffi::CStr::from_ptr(rxn_cstr).to_string_lossy().into_owned();
+        pg_sys::pfree(rxn_cstr.cast());
+
+        // Resolve target OID via syscache lookup (no SPI during planning!)
+        let fn_name = std::ffi::CString::new("bio_enzref_flux_rank_prevec_checked").unwrap();
+        let name_node = pg_sys::makeString(pg_sys::pstrdup(fn_name.as_ptr()));
+        let name_list = pg_sys::list_make1_impl(
+            pg_sys::NodeTag::T_List,
+            pg_sys::ListCell { ptr_value: name_node.cast() },
+        );
+        let argtypes = [
+            pg_sys::FLOAT4ARRAYOID,
+            pg_sys::TEXTOID,
+            pg_sys::INT4OID,
+            pg_sys::FLOAT4ARRAYOID,
+            pg_sys::FLOAT4ARRAYOID,
+        ];
+        let target_oid = pg_sys::LookupFuncName(name_list, argtypes.len() as i32, argtypes.as_ptr(), true);
+        if target_oid == pg_sys::InvalidOid {
+            return no_op();
+        }
+
+        let prevec_dim = BIO_VEC_G128_DIM; // 1280
+        let (react_s, prod_s) = pgbio_split_reaction_roles_str(&rxn_str);
+        let r_vec = pgbio_vectorize_reaction_side(&react_s, prevec_dim);
+        let p_vec = if prod_s.is_empty() {
+            r_vec.clone()
+        } else {
+            pgbio_vectorize_reaction_side(&prod_s, prevec_dim)
+        };
+
+        let dim_const = pg_sys::makeConst(
+            pg_sys::INT4OID,
+            -1,
+            pg_sys::InvalidOid,
+            4,
+            pg_sys::Datum::from(prevec_dim as i32 as usize),
+            false,
+            true,
+        );
+        let r_const = pgbio_make_float4_array_const(&r_vec);
+        let p_const = pgbio_make_float4_array_const(&p_vec);
+
+        let new_args = pg_sys::list_make5_impl(
+            pg_sys::NodeTag::T_List,
+            pg_sys::ListCell { ptr_value: arg0.cast() },
+            pg_sys::ListCell { ptr_value: arg1.cast() },
+            pg_sys::ListCell { ptr_value: dim_const.cast() },
+            pg_sys::ListCell { ptr_value: r_const.cast() },
+            pg_sys::ListCell { ptr_value: p_const.cast() },
+        );
+        let new_expr = pg_sys::makeFuncExpr(
+            target_oid,
+            (*fcall).funcresulttype,
+            new_args,
+            (*fcall).funccollid,
+            (*fcall).inputcollid,
+            pg_sys::CoercionForm::COERCE_EXPLICIT_CALL,
+        );
+        pgrx::Internal::from(Some(pg_sys::Datum::from(new_expr as usize)))
+    }
+}
+
+/// Computes the exact linker gap in residues between two ordered `int4range` windows
+/// (`lower(b) - upper(a)` when `a << b`; negative on overlap or reversed order).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_int4range_linker_gap(a: pgrx::Range<i32>, b: pgrx::Range<i32>) -> i32 {
+    let (Some(a_hi_b), Some(b_lo_b)) = (a.upper(), b.lower()) else {
+        return i32::MIN;
+    };
+    let a_hi = match a_hi_b {
+        pgrx::datum::RangeBound::Inclusive(v) => *v + 1,
+        pgrx::datum::RangeBound::Exclusive(v) => *v,
+        pgrx::datum::RangeBound::Infinite => return i32::MIN,
+    };
+    let b_lo = match b_lo_b {
+        pgrx::datum::RangeBound::Inclusive(v) => *v,
+        pgrx::datum::RangeBound::Exclusive(v) => *v + 1,
+        pgrx::datum::RangeBound::Infinite => return i32::MIN,
+    };
+    b_lo - a_hi
+}
+
+// ---------------------------------------------------------------------
+// Part B: `Foldseek-Interface` Discontinuous 3D PPI Linearization
+// (Strom, Cha, Kim, Sajal, Gilchrist, Steinegger & Luck, bioRxiv 2026.08.24.746585)
+// ---------------------------------------------------------------------
+
+const BIO_INTF_3DI_ALPHABET: [u8; 20] = *b"ACDEFGHIKLMNPQRSTVWY";
+
+fn pgbio_3di_char_to_idx(c: u8) -> usize {
+    let up = c.to_ascii_uppercase();
+    for (i, &ch) in BIO_INTF_3DI_ALPHABET.iter().enumerate() {
+        if ch == up {
+            return i;
+        }
+    }
+    (up as usize) % 20
+}
+
+fn pgbio_linearize_chain_3di_sketch(res_idx: &[i32], states: &str) -> ([u64; 2], i32) {
+    let chars: Vec<u8> = states.bytes().filter(|b| b.is_ascii_alphabetic()).collect();
+    let n = res_idx.len().min(chars.len());
+    if n == 0 {
+        return ([0xAAAA_AAAA_AAAA_AAAA, 0xAAAA_AAAA_AAAA_AAAA], 0);
+    }
+    // Sort monotonically N -> C (solves the interface discontinuity problem!)
+    let mut pairs: Vec<(i32, usize)> = (0..n)
+        .map(|i| (res_idx[i], pgbio_3di_char_to_idx(chars[i])))
+        .collect();
+    pairs.sort_by_key(|&(pos, _)| pos);
+
+    let mut accum = [0.0f64; 128];
+    for i in 0..n {
+        let s0 = pairs[i].1 as u64;
+        let s1 = pairs[(i + 1) % n].1 as u64;
+        let s2 = pairs[(i + 2) % n].1 as u64;
+        let gap = if i + 1 < n {
+            (pairs[i + 1].0 - pairs[i].0).clamp(1, 32) as u64
+        } else {
+            1u64
+        };
+        // Encode local 3Di sequence + jump-bucket (contiguous vs discontinuous segment boundary)
+        let seg_bit = if gap > 3 { 1u64 } else { 0u64 };
+        let k_lo = (s0 * 400 + s1 * 20 + s2).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seg_bit;
+        let k_hi = (s0 * 20 + s2).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (gap << 11);
+        let h_lo = fmix64(k_lo ^ 0x517C_C1B7_2722_0A95);
+        let h_hi = fmix64(k_hi ^ 0x94D0_49BB_1331_11EB);
+        for b in 0..64 {
+            accum[b] += if ((h_lo >> b) & 1) != 0 { 1.0 } else { -1.0 };
+            accum[64 + b] += if ((h_hi >> b) & 1) != 0 { 1.0 } else { -1.0 };
+        }
+    }
+
+    let mut order: [usize; 128] = std::array::from_fn(|i| i);
+    order.sort_by(|&a, &b| {
+        accum[b]
+            .partial_cmp(&accum[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    let mut bits = [0u64; 2];
+    for &bit_idx in order.iter().take(64) {
+        bits[bit_idx >> 6] |= 1u64 << (bit_idx & 63);
+    }
+    (bits, n as i32)
+}
+
+#[inline(always)]
+fn pgbio_cos_64hot(a: [u64; 2], b: [u64; 2]) -> f32 {
+    let shared = (a[0] & b[0]).count_ones() + (a[1] & b[1]).count_ones();
+    ((shared as f32) / 64.0).clamp(0.0, 1.0)
+}
+
+/// Inline zero-TOAST `BioInterface3Di` storing separate N->C linearized 128-bit 64-hot `POPCNT`
+/// sketches for both chains so chain-swap symmetry `(A, B) == (B, A)` is exact in 4 `POPCNT` ops.
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct BioInterface3Di {
+    pub len_a: i32,
+    pub len_b: i32,
+    pub ordered_frac_a: f32,
+    pub ordered_frac_b: f32,
+    pub bits_a: [u64; 2],
+    pub bits_b: [u64; 2],
+}
+
+/// Linearizes discontinuous interface residues on chains A and B monotonically N->C and builds
+/// a chain-swap-aware inline `BioInterface3Di` sketch.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_interface_3di_linearize(
+    chain_a_idx: Vec<i32>,
+    chain_a_3di: &str,
+    chain_b_idx: Vec<i32>,
+    chain_b_3di: &str,
+    ordered_flags_a: default!(Option<Vec<bool>>, "NULL"),
+    ordered_flags_b: default!(Option<Vec<bool>>, "NULL"),
+) -> BioInterface3Di {
+    let (bits_a, len_a) = pgbio_linearize_chain_3di_sketch(&chain_a_idx, chain_a_3di);
+    let (bits_b, len_b) = pgbio_linearize_chain_3di_sketch(&chain_b_idx, chain_b_3di);
+    let frac = |flags: Option<Vec<bool>>| -> f32 {
+        match flags {
+            Some(v) if !v.is_empty() => {
+                (v.iter().filter(|&&b| b).count() as f32) / (v.len() as f32)
+            }
+            _ => 1.0,
+        }
+    };
+    BioInterface3Di {
+        len_a,
+        len_b,
+        ordered_frac_a: frac(ordered_flags_a),
+        ordered_frac_b: frac(ordered_flags_b),
+        bits_a,
+        bits_b,
+    }
+}
+
+/// Returns a chain-swapped `(B, A)` copy of a `BioInterface3Di`.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_interface_3di_swap(intf: BioInterface3Di) -> BioInterface3Di {
+    BioInterface3Di {
+        len_a: intf.len_b,
+        len_b: intf.len_a,
+        ordered_frac_a: intf.ordered_frac_b,
+        ordered_frac_b: intf.ordered_frac_a,
+        bits_a: intf.bits_b,
+        bits_b: intf.bits_a,
+    }
+}
+
+/// Computes exact chain-swap-aware similarity between two `BioInterface3Di` complexes.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_interface_3di_similarity(
+    a: BioInterface3Di,
+    b: BioInterface3Di,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(direct_sim, f32),
+        name!(swapped_sim, f32),
+        name!(best_sim, f32),
+        name!(is_swapped_match, bool),
+        name!(ordered_overlap, f32),
+        name!(is_convergent_interface, bool),
+    ),
+> {
+    let direct = 0.5 * (pgbio_cos_64hot(a.bits_a, b.bits_a) + pgbio_cos_64hot(a.bits_b, b.bits_b));
+    let swapped = 0.5 * (pgbio_cos_64hot(a.bits_a, b.bits_b) + pgbio_cos_64hot(a.bits_b, b.bits_a));
+    let is_swap = swapped > direct;
+    let best = direct.max(swapped);
+    let ord_a = 0.5 * (a.ordered_frac_a + a.ordered_frac_b);
+    let ord_b = 0.5 * (b.ordered_frac_a + b.ordered_frac_b);
+    let ord_ov = (1.0 - (ord_a - ord_b).abs()).clamp(0.0, 1.0);
+    pgrx::iter::TableIterator::once((direct, swapped, best, is_swap, ord_ov, best >= 0.65))
+}
+
+/// Planner-visible chain-swap-invariant `BioInterface3Di` distance (`1.0 - best_sim`, 4 `POPCNT` ops).
+#[pg_operator(immutable, parallel_safe)]
+#[opname(<|>)]
+pub fn bio_interface_3di_distance(a: BioInterface3Di, b: BioInterface3Di) -> f32 {
+    let direct = 0.5 * (pgbio_cos_64hot(a.bits_a, b.bits_a) + pgbio_cos_64hot(a.bits_b, b.bits_b));
+    let swapped = 0.5 * (pgbio_cos_64hot(a.bits_a, b.bits_b) + pgbio_cos_64hot(a.bits_b, b.bits_a));
+    (1.0 - direct.max(swapped)).clamp(0.0, 1.0)
+}
+
+/// Streaming state for parallel-safe `bio_interface_3di_agg(chain_tag, res_idx, state_3di, is_ordered)`.
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BioInterface3DiAggState {
+    pub chain_a: Vec<(i32, u8, bool)>,
+    pub chain_b: Vec<(i32, u8, bool)>,
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_interface_3di_agg_sfunc(
+    state: Option<BioInterface3DiAggState>,
+    chain_tag: Option<&str>,
+    res_idx: Option<i32>,
+    state_3di: Option<&str>,
+    is_ordered: Option<bool>,
+) -> Option<BioInterface3DiAggState> {
+    let (Some(tag), Some(pos), Some(s3)) = (chain_tag, res_idx, state_3di) else {
+        return state;
+    };
+    let Some(ch) = s3.bytes().find(|b| b.is_ascii_alphabetic()) else {
+        return state;
+    };
+    let mut st = state.unwrap_or(BioInterface3DiAggState {
+        chain_a: Vec::new(),
+        chain_b: Vec::new(),
+    });
+    let ord = is_ordered.unwrap_or(true);
+    let t = tag.trim().to_ascii_uppercase();
+    if t == "B" || t == "2" {
+        st.chain_b.push((pos, ch, ord));
+    } else {
+        st.chain_a.push((pos, ch, ord));
+    }
+    Some(st)
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_interface_3di_agg_combine(
+    a: Option<BioInterface3DiAggState>,
+    b: Option<BioInterface3DiAggState>,
+) -> Option<BioInterface3DiAggState> {
+    match (a, b) {
+        (None, x) => x,
+        (x, None) => x,
+        (Some(mut sa), Some(mut sb)) => {
+            sa.chain_a.append(&mut sb.chain_a);
+            sa.chain_b.append(&mut sb.chain_b);
+            Some(sa)
+        }
+    }
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_interface_3di_agg_ffunc(state: Option<BioInterface3DiAggState>) -> BioInterface3Di {
+    let Some(mut st) = state else {
+        return bio_interface_3di_linearize(Vec::new(), "", Vec::new(), "", None, None);
+    };
+    st.chain_a.sort_by_key(|&(p, _, _)| p);
+    st.chain_b.sort_by_key(|&(p, _, _)| p);
+    let idx_a: Vec<i32> = st.chain_a.iter().map(|&(p, _, _)| p).collect();
+    let seq_a: String = st.chain_a.iter().map(|&(_, c, _)| c as char).collect();
+    let ord_a: Vec<bool> = st.chain_a.iter().map(|&(_, _, o)| o).collect();
+    let idx_b: Vec<i32> = st.chain_b.iter().map(|&(p, _, _)| p).collect();
+    let seq_b: String = st.chain_b.iter().map(|&(_, c, _)| c as char).collect();
+    let ord_b: Vec<bool> = st.chain_b.iter().map(|&(_, _, o)| o).collect();
+    bio_interface_3di_linearize(idx_a, &seq_a, idx_b, &seq_b, Some(ord_a), Some(ord_b))
+}
+
+// Wire PROSUPPORT onto `bio_enzref_flux_rank_smiles` + Official `Foldseek-Interface` Catalog & DSL
+pgrx::extension_sql!(
+    r#"
+ALTER FUNCTION bio_enzref_flux_rank_smiles(real[], text)
+    SUPPORT bio_enzref_flux_rank_smiles_support;
+
+CREATE OR REPLACE FUNCTION bio_tether_pair_ok(a int4range, b int4range, min_linker integer DEFAULT 4)
+RETURNS boolean
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT (a << b) AND (bio_int4range_linker_gap(a, b) >= min_linker);
+$$;
+
+CREATE TABLE IF NOT EXISTS bio_interface_cutoff_profiles (
+    profile_name text PRIMARY KEY,
+    contact_atom text NOT NULL,
+    dist_cutoff_a real NOT NULL,
+    min_interface_res integer NOT NULL,
+    ordered_plddt_min real NOT NULL,
+    notes text NOT NULL DEFAULT '',
+    is_builtin boolean NOT NULL DEFAULT false
+);
+
+INSERT INTO bio_interface_cutoff_profiles
+    (profile_name, contact_atom, dist_cutoff_a, min_interface_res, ordered_plddt_min, notes, is_builtin)
+VALUES
+    ('heavy_atom_4_5a', 'heavy', 4.5, 6, 70.0, 'Canonical heavy-atom contact interface definition', true),
+    ('cb_ca_8_0a',      'CB/CA', 8.0, 8, 70.0, 'Foldseek-Interface fast coarse C-beta/C-alpha dimer screen', true),
+    ('strict_core_4_0a','heavy', 4.0, 5, 80.0, 'High-confidence obligate core / hotspot mimicry screen', true)
+ON CONFLICT (profile_name) DO NOTHING;
+
+DO $$
+BEGIN
+    PERFORM pg_catalog.pg_extension_config_dump('bio_interface_cutoff_profiles', 'WHERE NOT is_builtin');
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
+
+CREATE AGGREGATE bio_interface_3di_agg(chain_tag text, res_idx integer, state_3di text, is_ordered boolean) (
+    SFUNC = bio_interface_3di_agg_sfunc,
+    STYPE = BioInterface3DiAggState,
+    COMBINEFUNC = bio_interface_3di_agg_combine,
+    FINALFUNC = bio_interface_3di_agg_ffunc,
+    PARALLEL = SAFE
+);
+
+CREATE SCHEMA IF NOT EXISTS interface3di;
+
+CREATE OR REPLACE FUNCTION interface3di.profiles()
+RETURNS SETOF bio_interface_cutoff_profiles
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_interface_cutoff_profiles ORDER BY profile_name;
+$$;
+
+CREATE OR REPLACE FUNCTION interface3di.swap(intf BioInterface3Di)
+RETURNS BioInterface3Di
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT bio_interface_3di_swap(intf);
+$$;
+
+CREATE OR REPLACE FUNCTION interface3di.compare(a BioInterface3Di, b BioInterface3Di)
+RETURNS TABLE(direct_sim real, swapped_sim real, best_sim real, is_swapped_match boolean, ordered_overlap real, is_convergent_interface boolean)
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_interface_3di_similarity(a, b);
+$$;
+
+CREATE OR REPLACE FUNCTION interface3di.distance(a BioInterface3Di, b BioInterface3Di)
+RETURNS real
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT a <|> b;
+$$;
+"#,
+    name = "layer32_prosupport_and_interface3di_catalog_dsl",
+    requires = [
+        bio_enzref_flux_rank_smiles,
+        bio_enzref_flux_rank_smiles_support,
+        bio_enzref_flux_rank_prevec_checked,
+        bio_int4range_linker_gap,
+        BioInterface3Di,
+        BioInterface3DiAggState,
+        bio_interface_3di_agg_sfunc,
+        bio_interface_3di_agg_combine,
+        bio_interface_3di_agg_ffunc,
+        bio_interface_3di_swap,
+        bio_interface_3di_similarity,
+        bio_interface_3di_distance
+    ]
+);
+
 /// Returns the compiled `pg_bio` extension semantic version (`CARGO_PKG_VERSION`).
 #[pg_extern(immutable, parallel_safe)]
 pub fn pg_bio_version() -> &'static str {
@@ -29409,6 +29930,118 @@ $mgf$)
         assert!(tan_same.unwrap() > 0.45 && is_eq_same.unwrap());
         assert!(tan_diff.unwrap() < 0.25);
     }
+
+    #[pg_test]
+    fn test_layer32_prosupport_folds_const_smiles_and_parity() {
+        // Confirm prosupport is registered in pg_proc
+        let has_support = Spi::get_one::<bool>(
+            "SELECT prosupport <> 0 FROM pg_proc WHERE proname = 'bio_enzref_flux_rank_smiles';",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(has_support, "bio_enzref_flux_rank_smiles must register pg_proc.prosupport");
+
+        Spi::run(
+            "CREATE TABLE l32_enz AS
+             SELECT g, ARRAY(SELECT sin((g * 0.1 + i * 0.01)::float8)::float4 FROM generate_series(1, 1280) i) AS v
+             FROM generate_series(1, 5) g;",
+        )
+        .unwrap();
+
+        // EXPLAIN must show planner rewrite to `bio_enzref_flux_rank_prevec_checked`
+        let explain_text: String = Spi::connect(|client| {
+            let tup = client
+                .select(
+                    "EXPLAIN (VERBOSE) SELECT bio_enzref_flux_rank_smiles(v, 'CC(=O)O.O>>CC(=O)O') FROM l32_enz;",
+                    None,
+                    &[],
+                )
+                .unwrap();
+            tup.map(|r| r.get::<String>(1).unwrap().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        assert!(
+            explain_text.contains("bio_enzref_flux_rank_prevec_checked"),
+            "EXPLAIN must show PROSUPPORT rewrite, got:\n{}",
+            explain_text
+        );
+
+        // Exact numerical parity against direct SMILES evaluation on both 1280-D and non-1280-D (64-D fallback)
+        let (max_err_1280, max_err_64, gap_ok) = Spi::get_three::<f32, f32, bool>(
+            "SELECT
+                (SELECT max(abs(bio_enzref_flux_rank_smiles(v, 'CC(=O)O>>CCO') - bio_enzref_flux_rank_smiles(v, ('CC(=O)O>>CCO')::text || ''))) FROM l32_enz),
+                (SELECT abs(bio_enzref_flux_rank_smiles(ARRAY(SELECT 0.1::float4 FROM generate_series(1, 64)), 'CCO>>CC=O') - bio_enzref_flux_rank_smiles(ARRAY(SELECT 0.1::float4 FROM generate_series(1, 64)), ('CCO>>CC=O')::text || ''))),
+                bio_tether_pair_ok('[5,15)'::int4range, '[21,31)'::int4range, 6) AND NOT bio_tether_pair_ok('[5,15)'::int4range, '[18,28)'::int4range, 6);",
+        )
+        .unwrap();
+        assert!(max_err_1280.unwrap() < 1e-6);
+        assert!(max_err_64.unwrap() < 1e-6);
+        assert!(gap_ok.unwrap());
+    }
+
+    #[pg_test]
+    fn test_layer32_interface3di_chain_swap_and_agg() {
+        let n_prof = Spi::get_one::<i64>("SELECT count(*) FROM interface3di.profiles();")
+            .unwrap()
+            .unwrap();
+        assert_eq!(n_prof, 3);
+
+        let (swap_dist, col_bytes, agg_dist, diff_dist): (f32, i32, f32, f32) = Spi::connect(|client| {
+            let row = client
+                .select(
+                    "WITH i_ab AS (
+                        SELECT bio_interface_3di_linearize(
+                            ARRAY[12, 45, 46, 47, 88, 91]::int4[], 'ACDEFG',
+                            ARRAY[5, 6, 7, 30, 31, 60]::int4[], 'HIKLMN',
+                            ARRAY[true,true,true,true,false,true]::bool[],
+                            ARRAY[true,true,true,true,true,true]::bool[]
+                        ) AS intf
+                    ),
+                    rows_in AS (
+                        SELECT 'A' AS ch, 12 AS r, 'A' AS s, true AS o UNION ALL
+                        SELECT 'A', 88, 'F', false UNION ALL
+                        SELECT 'A', 45, 'C', true UNION ALL
+                        SELECT 'A', 46, 'D', true UNION ALL
+                        SELECT 'A', 47, 'E', true UNION ALL
+                        SELECT 'A', 91, 'G', true UNION ALL -- intentionally scrambled order
+                        SELECT 'B', 30, 'L', true UNION ALL
+                        SELECT 'B', 5, 'H', true UNION ALL
+                        SELECT 'B', 6, 'I', true UNION ALL
+                        SELECT 'B', 7, 'K', true UNION ALL
+                        SELECT 'B', 31, 'M', true UNION ALL
+                        SELECT 'B', 60, 'N', true
+                    ),
+                    agg_ab AS (SELECT bio_interface_3di_agg(ch, r, s, o) AS intf FROM rows_in),
+                    other AS (
+                        SELECT bio_interface_3di_linearize(
+                            ARRAY[1,2,3,4,5,6]::int4[], 'WWWWWW',
+                            ARRAY[10,11,12,13,14,15]::int4[], 'YYYYYY'
+                        ) AS intf
+                    )
+                    SELECT interface3di.distance(i_ab.intf, interface3di.swap(i_ab.intf)),
+                           pg_column_size(i_ab.intf),
+                           interface3di.distance(i_ab.intf, agg_ab.intf),
+                           interface3di.distance(i_ab.intf, other.intf)
+                    FROM i_ab, agg_ab, other;",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .first();
+            (
+                row.get::<f32>(1).unwrap().unwrap(),
+                row.get::<i32>(2).unwrap().unwrap(),
+                row.get::<f32>(3).unwrap().unwrap(),
+                row.get::<f32>(4).unwrap().unwrap(),
+            )
+        });
+        assert!(swap_dist.abs() < 1e-6, "chain swap (A,B)==(B,A) must have distance 0.0");
+        assert!(col_bytes < 512, "BioInterface3Di must stay inline (<512 B, zero TOAST)");
+        assert!(agg_dist.abs() < 1e-6, "scrambled rows aggregate must equal linearized form exactly");
+        assert!(diff_dist > 0.2, "unrelated interface must have larger distance");
+    }
+
 }
 
 #[cfg(test)]
