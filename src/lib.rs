@@ -24742,6 +24742,793 @@ $$;
 );
 
 // =====================================================================
+// Layer 31: PG 19 Elastic AIO `ReadStream` Prefetching & `ECIFP` 3D
+// Protein-Ligand Interaction Fingerprints (`bioRxiv 2026.04.17.719144`)
+//
+// Part A: Native PostgreSQL 19 `read_stream` (`READ_STREAM_FULL |
+//         READ_STREAM_USE_BATCHING`) overlapping elastic AIO page reads
+//         with inline `pgvector` `halfvec` decoding & Top-K reranking,
+//         plus apples-to-apples ReadStream vs ReadBuffer benchmarking.
+// Part B: EMBL-EBI / PDBe `ECIFP` 15-subtype Arpeggio contact typing +
+//         circular pair-environment hashing into an inline 1024-bit
+//         `BioEcifp` varlena (`<%>` Tanimoto distance in 16 POPCNT ops),
+//         official catalog tables (`bio_arpeggio_interaction_rules`,
+//         `bio_ecifp_params`), parallel-safe streaming aggregate
+//         `bio_ecifp_agg`, and Scientist DSL schema `ecifp.*`.
+// =====================================================================
+
+#[repr(C)]
+struct PgbioBlockListStreamState {
+    blocks: *const pg_sys::BlockNumber,
+    len: usize,
+    pos: usize,
+}
+
+unsafe extern "C-unwind" fn pgbio_block_list_read_stream_cb(
+    _stream: *mut pg_sys::ReadStream,
+    callback_private_data: *mut std::ffi::c_void,
+    _per_buffer_data: *mut std::ffi::c_void,
+) -> pg_sys::BlockNumber {
+    let st = &mut *(callback_private_data as *mut PgbioBlockListStreamState);
+    if st.pos >= st.len {
+        return pg_sys::InvalidBlockNumber;
+    }
+    let blk = *st.blocks.add(st.pos);
+    st.pos += 1;
+    blk
+}
+
+/// Prefetches unique sorted heap/index blocks via PostgreSQL 19 elastic AIO `ReadStream`
+/// (`READ_STREAM_FULL | READ_STREAM_USE_BATCHING`), returning timing and buffer counts.
+#[pg_extern(volatile, parallel_safe)]
+pub fn bio_readstream_prefetch_blocks(
+    rel: pg_sys::Oid,
+    block_numbers: Vec<i32>,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(blocks_requested, i64),
+        name!(unique_blocks, i64),
+        name!(valid_blocks, i64),
+        name!(elapsed_ms, f64),
+        name!(prefetch_mode, String),
+    ),
+> {
+    let req_len = block_numbers.len() as i64;
+    let t0 = std::time::Instant::now();
+    let (uniq_cnt, valid_cnt) = unsafe {
+        let relation = pg_sys::relation_open(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        let nblocks = pg_sys::RelationGetNumberOfBlocksInFork(
+            relation,
+            pg_sys::ForkNumber::MAIN_FORKNUM,
+        );
+        let mut blks: Vec<pg_sys::BlockNumber> = block_numbers
+            .into_iter()
+            .filter_map(|b| if b >= 0 && (b as u32) < nblocks { Some(b as u32) } else { None })
+            .collect();
+        blks.sort_unstable();
+        blks.dedup();
+        let uniq = blks.len() as i64;
+        let mut valid = 0i64;
+        if !blks.is_empty() {
+            let mut state = PgbioBlockListStreamState {
+                blocks: blks.as_ptr(),
+                len: blks.len(),
+                pos: 0,
+            };
+            let flags = (pg_sys::READ_STREAM_FULL | pg_sys::READ_STREAM_USE_BATCHING) as i32;
+            let stream = pg_sys::read_stream_begin_relation(
+                flags,
+                std::ptr::null_mut(),
+                relation,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+                Some(pgbio_block_list_read_stream_cb),
+                (&mut state as *mut PgbioBlockListStreamState).cast(),
+                0,
+            );
+            loop {
+                pgrx::check_for_interrupts();
+                let buf = pg_sys::read_stream_next_buffer(stream, std::ptr::null_mut());
+                if !pg_sys::BufferIsValid(buf) {
+                    break;
+                }
+                valid += 1;
+                pg_sys::ReleaseBuffer(buf);
+            }
+            pg_sys::read_stream_end(stream);
+        }
+        pg_sys::relation_close(relation, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        (uniq, valid)
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    pgrx::iter::TableIterator::once((
+        req_len,
+        uniq_cnt,
+        valid_cnt,
+        ms,
+        "pg19_read_stream_batch_aio".to_string(),
+    ))
+}
+
+/// Apples-to-apples comparison between PG 19 `ReadStream` (`READ_STREAM_FULL | READ_STREAM_USE_BATCHING`)
+/// and synchronous `ReadBuffer` (queue depth 1) over the same deduplicated block list.
+#[pg_extern(volatile, parallel_safe)]
+pub fn bio_readstream_benchmark_mode(
+    rel: pg_sys::Oid,
+    block_numbers: Vec<i32>,
+    use_readstream: default!(bool, true),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(mode, String),
+        name!(unique_blocks, i64),
+        name!(valid_blocks, i64),
+        name!(elapsed_ms, f64),
+    ),
+> {
+    let t0 = std::time::Instant::now();
+    let (uniq_cnt, valid_cnt) = unsafe {
+        let relation = pg_sys::relation_open(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        let nblocks = pg_sys::RelationGetNumberOfBlocksInFork(
+            relation,
+            pg_sys::ForkNumber::MAIN_FORKNUM,
+        );
+        let mut blks: Vec<pg_sys::BlockNumber> = block_numbers
+            .into_iter()
+            .filter_map(|b| if b >= 0 && (b as u32) < nblocks { Some(b as u32) } else { None })
+            .collect();
+        blks.sort_unstable();
+        blks.dedup();
+        let uniq = blks.len() as i64;
+        let mut valid = 0i64;
+        if use_readstream && !blks.is_empty() {
+            let mut state = PgbioBlockListStreamState {
+                blocks: blks.as_ptr(),
+                len: blks.len(),
+                pos: 0,
+            };
+            let flags = (pg_sys::READ_STREAM_FULL | pg_sys::READ_STREAM_USE_BATCHING) as i32;
+            let stream = pg_sys::read_stream_begin_relation(
+                flags,
+                std::ptr::null_mut(),
+                relation,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+                Some(pgbio_block_list_read_stream_cb),
+                (&mut state as *mut PgbioBlockListStreamState).cast(),
+                0,
+            );
+            loop {
+                pgrx::check_for_interrupts();
+                let buf = pg_sys::read_stream_next_buffer(stream, std::ptr::null_mut());
+                if !pg_sys::BufferIsValid(buf) {
+                    break;
+                }
+                valid += 1;
+                pg_sys::ReleaseBuffer(buf);
+            }
+            pg_sys::read_stream_end(stream);
+        } else {
+            for &blk in &blks {
+                pgrx::check_for_interrupts();
+                let buf = pg_sys::ReadBuffer(relation, blk);
+                if pg_sys::BufferIsValid(buf) {
+                    valid += 1;
+                    pg_sys::ReleaseBuffer(buf);
+                }
+            }
+        }
+        pg_sys::relation_close(relation, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        (uniq, valid)
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mode = if use_readstream {
+        "pg19_read_stream_batch_aio".to_string()
+    } else {
+        "sync_readbuffer_qd1".to_string()
+    };
+    pgrx::iter::TableIterator::once((mode, uniq_cnt, valid_cnt, ms))
+}
+
+#[inline]
+unsafe fn pgbio_halfvec_cosine_from_datum(datum: pg_sys::Datum, query: &[f32], q_norm: f64) -> Option<f64> {
+    if q_norm <= 1e-12 {
+        return None;
+    }
+    let raw_ptr = datum.cast_mut_ptr::<pg_sys::varlena>();
+    if raw_ptr.is_null() {
+        return None;
+    }
+    let detoasted = pg_sys::pg_detoast_datum(raw_ptr);
+    let data_ptr = (detoasted as *const u8).add(4); // 4-byte standard varlena header after detoast
+    let dim = u16::from_le_bytes([*data_ptr, *data_ptr.add(1)]) as usize;
+    let unused = u16::from_le_bytes([*data_ptr.add(2), *data_ptr.add(3)]);
+    let result = if unused == 0 && dim == query.len() && dim > 0 {
+        let vals_ptr = data_ptr.add(4);
+        let mut dot = 0.0f64;
+        let mut v_norm_sq = 0.0f64;
+        for i in 0..dim {
+            let bits = u16::from_le_bytes([*vals_ptr.add(i * 2), *vals_ptr.add(i * 2 + 1)]);
+            let vf = pgbio_f16_bits_to_f32(bits) as f64;
+            let qf = query[i] as f64;
+            dot += vf * qf;
+            v_norm_sq += vf * vf;
+        }
+        let v_norm = v_norm_sq.sqrt();
+        if v_norm > 1e-12 {
+            Some((1.0 - (dot / (v_norm * q_norm)).clamp(-1.0, 1.0)).clamp(0.0, 2.0))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if detoasted != raw_ptr {
+        pg_sys::pfree(detoasted.cast());
+    }
+    result
+}
+
+/// PG 19 `ReadStream`-accelerated exact `halfvec` cosine Top-K reranker directly over candidate `TID[]`s.
+/// Deduplicates and sorts block numbers, overlaps elastic AIO heap reads with inline `f16` decoding,
+/// and returns exact Top-K `(rank, ctid, cosine_distance, blocks_read, unique_blocks)`.
+#[pg_extern(volatile, parallel_safe)]
+pub fn bio_readstream_rerank_halfvec_tids(
+    rel: pg_sys::Oid,
+    tids: Vec<pg_sys::ItemPointerData>,
+    attnum: i16,
+    query: Vec<f32>,
+    top_k: default!(i32, 10),
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(rank, i32),
+        name!(ctid, pg_sys::ItemPointerData),
+        name!(cosine_distance, f64),
+        name!(tids_scanned, i64),
+        name!(unique_blocks, i64),
+    ),
+> {
+    let k = top_k.max(1) as usize;
+    let q_norm = query.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    if tids.is_empty() || query.is_empty() || q_norm <= 1e-12 || attnum <= 0 {
+        return pgrx::iter::TableIterator::new(Vec::new().into_iter());
+    }
+
+    let mut grouped: Vec<(pg_sys::BlockNumber, pg_sys::OffsetNumber)> = tids
+        .iter()
+        .map(|tid| {
+            let blk = ((tid.ip_blkid.bi_hi as u32) << 16) | (tid.ip_blkid.bi_lo as u32);
+            (blk, tid.ip_posid)
+        })
+        .collect();
+    grouped.sort_unstable();
+    grouped.dedup();
+
+    let mut scored: Vec<(f64, pg_sys::ItemPointerData)> = Vec::with_capacity(grouped.len());
+    let mut uniq_blocks = 0i64;
+    let mut tids_scanned = 0i64;
+
+    unsafe {
+        let relation = pg_sys::relation_open(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        let nblocks = pg_sys::RelationGetNumberOfBlocksInFork(
+            relation,
+            pg_sys::ForkNumber::MAIN_FORKNUM,
+        );
+        let tupdesc = (*relation).rd_att;
+        if attnum as i32 <= (*tupdesc).natts {
+            let mut blks: Vec<pg_sys::BlockNumber> = Vec::new();
+            let mut offsets_per_blk: Vec<Vec<pg_sys::OffsetNumber>> = Vec::new();
+            for (blk, off) in grouped {
+                if blk >= nblocks || off == 0 {
+                    continue;
+                }
+                if blks.last().copied() == Some(blk) {
+                    offsets_per_blk.last_mut().unwrap().push(off);
+                } else {
+                    blks.push(blk);
+                    offsets_per_blk.push(vec![off]);
+                }
+            }
+            uniq_blocks = blks.len() as i64;
+            if !blks.is_empty() {
+                let mut state = PgbioBlockListStreamState {
+                    blocks: blks.as_ptr(),
+                    len: blks.len(),
+                    pos: 0,
+                };
+                let flags = (pg_sys::READ_STREAM_FULL | pg_sys::READ_STREAM_USE_BATCHING) as i32;
+                let stream = pg_sys::read_stream_begin_relation(
+                    flags,
+                    std::ptr::null_mut(),
+                    relation,
+                    pg_sys::ForkNumber::MAIN_FORKNUM,
+                    Some(pgbio_block_list_read_stream_cb),
+                    (&mut state as *mut PgbioBlockListStreamState).cast(),
+                    0,
+                );
+                let mut blk_idx = 0usize;
+                loop {
+                    pgrx::check_for_interrupts();
+                    let buf = pg_sys::read_stream_next_buffer(stream, std::ptr::null_mut());
+                    if !pg_sys::BufferIsValid(buf) {
+                        break;
+                    }
+                    let blkno = blks[blk_idx];
+                    let offs = &offsets_per_blk[blk_idx];
+                    blk_idx += 1;
+
+                    pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as _);
+                    let page = pg_sys::BufferGetPage(buf);
+                    let max_off = pg_sys::PageGetMaxOffsetNumber(page);
+                    for &off in offs {
+                        if off > max_off {
+                            continue;
+                        }
+                        let lp = pg_sys::PageGetItemId(page, off);
+                        if !pg_sys::ItemIdIsNormal!(lp) {
+                            continue;
+                        }
+                        let tup_hdr = pg_sys::PageGetItem(page, lp) as pg_sys::HeapTupleHeader;
+                        let mut htup = pg_sys::HeapTupleData {
+                            t_len: (*lp).lp_len(),
+                            t_self: pg_sys::ItemPointerData {
+                                ip_blkid: pg_sys::BlockIdData {
+                                    bi_hi: (blkno >> 16) as u16,
+                                    bi_lo: (blkno & 0xFFFF) as u16,
+                                },
+                                ip_posid: off,
+                            },
+                            t_tableOid: rel,
+                            t_data: tup_hdr,
+                        };
+                        let mut isnull = false;
+                        let datum = pg_sys::heap_getattr(&mut htup, attnum as i32, tupdesc, &mut isnull);
+                        if !isnull {
+                            tids_scanned += 1;
+                            if let Some(dist) = pgbio_halfvec_cosine_from_datum(datum, &query, q_norm) {
+                                scored.push((dist, htup.t_self));
+                            }
+                        }
+                    }
+                    pg_sys::UnlockReleaseBuffer(buf);
+                }
+                pg_sys::read_stream_end(stream);
+            }
+        }
+        pg_sys::relation_close(relation, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    }
+
+    scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.truncate(k);
+    let out = scored
+        .into_iter()
+        .enumerate()
+        .map(|(i, (dist, tid))| ((i + 1) as i32, tid, dist, tids_scanned, uniq_blocks))
+        .collect::<Vec<_>>();
+    pgrx::iter::TableIterator::new(out.into_iter())
+}
+
+// ---------------------------------------------------------------------
+// Part B: `ECIFP` 3D Protein-Ligand Interaction Fingerprints
+// (Kunnakkattu et al., EMBL-EBI / PDBe, bioRxiv 2026.04.17.719144)
+// ---------------------------------------------------------------------
+
+pub const BIO_ECIFP_WORDS: usize = 16; // 1024-bit fixed inline bitset = 128 B
+pub const BIO_ECIFP_BITS: usize = BIO_ECIFP_WORDS * 64;
+
+// 15 canonical Arpeggio interaction subtype bit positions (5.0 Å default cutoff)
+pub const ARP_COVALENT: i32 = 1 << 0;
+pub const ARP_CLASH: i32 = 1 << 1;
+pub const ARP_VDW: i32 = 1 << 2;
+pub const ARP_PROXIMAL: i32 = 1 << 3;
+pub const ARP_HBOND: i32 = 1 << 4;
+pub const ARP_WEAK_HBOND: i32 = 1 << 5;
+pub const ARP_HALOGEN: i32 = 1 << 6;
+pub const ARP_IONIC: i32 = 1 << 7;
+pub const ARP_METAL_COMPLEX: i32 = 1 << 8;
+pub const ARP_AROMATIC: i32 = 1 << 9;
+pub const ARP_HYDROPHOBIC: i32 = 1 << 10;
+pub const ARP_CARBONYL: i32 = 1 << 11;
+pub const ARP_POLAR: i32 = 1 << 12;
+pub const ARP_WEAK_POLAR: i32 = 1 << 13;
+pub const ARP_PI_CATION: i32 = 1 << 14;
+
+pub const ARP_POLAR_MASK: i32 = ARP_HBOND
+    | ARP_WEAK_HBOND
+    | ARP_IONIC
+    | ARP_METAL_COMPLEX
+    | ARP_CARBONYL
+    | ARP_POLAR
+    | ARP_PI_CATION;
+pub const ARP_HYDROPHOBIC_MASK: i32 = ARP_VDW | ARP_AROMATIC | ARP_HYDROPHOBIC;
+
+/// Inline zero-TOAST 1024-bit `ECIFP` protein-ligand interaction fingerprint.
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct BioEcifp {
+    pub popcnt: i32,
+    pub n_contacts: i32,
+    pub n_polar: i32,
+    pub n_hydrophobic: i32,
+    pub bond_radius: i16,
+    pub bits: [u64; BIO_ECIFP_WORDS],
+}
+
+#[inline(always)]
+fn pgbio_ecifp_set_pair(
+    bits: &mut [u64; BIO_ECIFP_WORDS],
+    prot_env: i32,
+    lig_env: i32,
+    interaction_mask: i32,
+    bond_radius: i16,
+) {
+    let mut m = interaction_mask & ((1 << 15) - 1);
+    let r = (bond_radius.max(0) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let p_h = fmix64((prot_env as u32 as u64) ^ 0x517C_C1B7_2722_0A95);
+    let l_h = fmix64((lig_env as u32 as u64) ^ 0x94D0_49BB_1331_11EB);
+    while m != 0 {
+        let bit_pos = m.trailing_zeros() as u64;
+        m &= m - 1;
+        let combined = fmix64(p_h ^ l_h.rotate_left(17) ^ (bit_pos.wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ r);
+        let idx = (combined as usize) & (BIO_ECIFP_BITS - 1);
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+    }
+}
+
+#[inline]
+fn pgbio_ecifp_finalize(
+    bits: [u64; BIO_ECIFP_WORDS],
+    n_contacts: i32,
+    n_polar: i32,
+    n_hydrophobic: i32,
+    bond_radius: i16,
+) -> BioEcifp {
+    let pop: u32 = bits.iter().map(|w| w.count_ones()).sum();
+    BioEcifp {
+        popcnt: pop as i32,
+        n_contacts,
+        n_polar,
+        n_hydrophobic,
+        bond_radius,
+        bits,
+    }
+}
+
+/// Classifies a single protein-ligand atom pair into the 15-bit Arpeggio interaction mask (5.0 Å cutoff).
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_classify_arpeggio_contact(
+    dist_a: f32,
+    elem_prot: &str,
+    elem_lig: &str,
+    charge_prot: default!(f32, 0.0),
+    charge_lig: default!(f32, 0.0),
+    is_arom_prot: default!(bool, false),
+    is_arom_lig: default!(bool, false),
+    angle_deg: default!(f32, 180.0),
+) -> i32 {
+    if dist_a <= 0.0 || dist_a > 5.0 {
+        return 0;
+    }
+    let ep = elem_prot.trim().to_ascii_uppercase();
+    let el = elem_lig.trim().to_ascii_uppercase();
+    let is_polar_atom = |e: &str| matches!(e, "N" | "O" | "S" | "P");
+    let is_halogen = |e: &str| matches!(e, "F" | "CL" | "BR" | "I");
+    let is_metal = |e: &str| matches!(e, "ZN" | "MG" | "FE" | "CA" | "MN" | "CU" | "CO" | "NI");
+
+    let mut mask = 0i32;
+    if dist_a < 1.85 {
+        mask |= ARP_COVALENT;
+    } else if dist_a < 2.25 {
+        mask |= ARP_CLASH;
+    } else if dist_a <= 3.85 {
+        mask |= ARP_VDW;
+    } else {
+        mask |= ARP_PROXIMAL;
+    }
+
+    // Hydrogen bonds & weak hydrogen bonds
+    if dist_a <= 3.5 && angle_deg >= 120.0 && is_polar_atom(&ep) && is_polar_atom(&el) {
+        mask |= ARP_HBOND | ARP_POLAR;
+    } else if dist_a <= 3.8 && angle_deg >= 110.0 && ((ep == "C" && is_polar_atom(&el)) || (el == "C" && is_polar_atom(&ep))) {
+        mask |= ARP_WEAK_HBOND | ARP_WEAK_POLAR;
+    } else if dist_a <= 3.9 && is_polar_atom(&ep) && is_polar_atom(&el) {
+        mask |= ARP_POLAR;
+    }
+
+    // Halogen bonds (sigma-hole)
+    if dist_a <= 3.7 && angle_deg >= 140.0 && ((is_halogen(&el) && matches!(ep.as_str(), "O" | "N" | "S")) || (is_halogen(&ep) && matches!(el.as_str(), "O" | "N" | "S"))) {
+        mask |= ARP_HALOGEN;
+    }
+
+    // Ionic salt bridge
+    if dist_a <= 4.0 && charge_prot * charge_lig < -0.25 {
+        mask |= ARP_IONIC | ARP_POLAR;
+    }
+
+    // Metal coordination
+    if dist_a <= 2.8 && ((is_metal(&ep) && is_polar_atom(&el)) || (is_metal(&el) && is_polar_atom(&ep))) {
+        mask |= ARP_METAL_COMPLEX | ARP_POLAR;
+    }
+
+    // Aromatic & pi-cation
+    if is_arom_prot && is_arom_lig && dist_a <= 4.8 {
+        mask |= ARP_AROMATIC;
+    }
+    if dist_a <= 4.8 && ((is_arom_prot && charge_lig > 0.5) || (is_arom_lig && charge_prot > 0.5)) {
+        mask |= ARP_PI_CATION | ARP_POLAR;
+    }
+
+    // Hydrophobic carbon/sulfur/halogen packing
+    if dist_a <= 4.5 && matches!(ep.as_str(), "C" | "S") && matches!(el.as_str(), "C" | "S" | "F" | "CL" | "BR" | "I") {
+        mask |= ARP_HYDROPHOBIC;
+    }
+
+    // Carbonyl dipole-dipole
+    if dist_a <= 3.6 && ep == "O" && el == "C" && angle_deg >= 90.0 {
+        mask |= ARP_CARBONYL;
+    }
+
+    mask
+}
+
+/// Encodes interacting protein-ligand atom-pair environments and 15-bit Arpeggio masks into `BioEcifp`.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_ecifp_encode_contacts(
+    prot_atom_env: Vec<i32>,
+    lig_atom_env: Vec<i32>,
+    interaction_masks: Vec<i32>,
+    bond_radius: default!(i16, 2),
+) -> BioEcifp {
+    let n = prot_atom_env
+        .len()
+        .min(lig_atom_env.len())
+        .min(interaction_masks.len());
+    let mut bits = [0u64; BIO_ECIFP_WORDS];
+    let mut n_contacts = 0i32;
+    let mut n_polar = 0i32;
+    let mut n_hydro = 0i32;
+    for i in 0..n {
+        let m = interaction_masks[i];
+        if m == 0 {
+            continue;
+        }
+        n_contacts += 1;
+        if (m & ARP_POLAR_MASK) != 0 {
+            n_polar += 1;
+        }
+        if (m & ARP_HYDROPHOBIC_MASK) != 0 {
+            n_hydro += 1;
+        }
+        pgbio_ecifp_set_pair(&mut bits, prot_atom_env[i], lig_atom_env[i], m, bond_radius);
+    }
+    pgbio_ecifp_finalize(bits, n_contacts, n_polar, n_hydro, bond_radius)
+}
+
+/// Computes Tanimoto, Dice, and binary cosine binding-mode equivalence between two `BioEcifp` fingerprints.
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_ecifp_similarity(
+    a: BioEcifp,
+    b: BioEcifp,
+) -> pgrx::iter::TableIterator<
+    'static,
+    (
+        name!(shared_bits, i32),
+        name!(union_bits, i32),
+        name!(tanimoto, f32),
+        name!(dice, f32),
+        name!(cosine_bin, f32),
+        name!(is_equivalent_mode, bool),
+    ),
+> {
+    let mut shared = 0u32;
+    let mut union = 0u32;
+    for w in 0..BIO_ECIFP_WORDS {
+        shared += (a.bits[w] & b.bits[w]).count_ones();
+        union += (a.bits[w] | b.bits[w]).count_ones();
+    }
+    let tan = if union > 0 { (shared as f32) / (union as f32) } else { 0.0 };
+    let denom_dice = (a.popcnt.max(0) + b.popcnt.max(0)) as f32;
+    let dice = if denom_dice > 0.0 { (2.0 * shared as f32) / denom_dice } else { 0.0 };
+    let denom_cos = ((a.popcnt.max(0) as f32) * (b.popcnt.max(0) as f32)).sqrt();
+    let cos = if denom_cos > 0.0 { (shared as f32) / denom_cos } else { 0.0 };
+    pgrx::iter::TableIterator::once((shared as i32, union as i32, tan, dice, cos, tan >= 0.45))
+}
+
+/// Planner-visible `BioEcifp` Tanimoto distance (`1.0 - Tanimoto`, 16 `POPCNT` instructions).
+#[pg_operator(immutable, parallel_safe)]
+#[opname(<%>)]
+pub fn bio_ecifp_tanimoto_distance(a: BioEcifp, b: BioEcifp) -> f32 {
+    let mut shared = 0u32;
+    let mut union = 0u32;
+    for w in 0..BIO_ECIFP_WORDS {
+        shared += (a.bits[w] & b.bits[w]).count_ones();
+        union += (a.bits[w] | b.bits[w]).count_ones();
+    }
+    if union > 0 {
+        (1.0 - (shared as f32) / (union as f32)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Streaming state for parallel-safe `bio_ecifp_agg(prot_env, lig_env, interaction_mask)`.
+#[derive(PostgresType, Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct BioEcifpAggState {
+    pub n_contacts: i32,
+    pub n_polar: i32,
+    pub n_hydrophobic: i32,
+    pub bits: [u64; BIO_ECIFP_WORDS],
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_ecifp_agg_sfunc(
+    state: Option<BioEcifpAggState>,
+    prot_env: Option<i32>,
+    lig_env: Option<i32>,
+    interaction_mask: Option<i32>,
+) -> Option<BioEcifpAggState> {
+    let (Some(pe), Some(le), Some(m)) = (prot_env, lig_env, interaction_mask) else {
+        return state;
+    };
+    if m == 0 {
+        return state;
+    }
+    let mut st = state.unwrap_or(BioEcifpAggState {
+        n_contacts: 0,
+        n_polar: 0,
+        n_hydrophobic: 0,
+        bits: [0u64; BIO_ECIFP_WORDS],
+    });
+    st.n_contacts += 1;
+    if (m & ARP_POLAR_MASK) != 0 {
+        st.n_polar += 1;
+    }
+    if (m & ARP_HYDROPHOBIC_MASK) != 0 {
+        st.n_hydrophobic += 1;
+    }
+    pgbio_ecifp_set_pair(&mut st.bits, pe, le, m, 2);
+    Some(st)
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_ecifp_agg_combine(
+    a: Option<BioEcifpAggState>,
+    b: Option<BioEcifpAggState>,
+) -> Option<BioEcifpAggState> {
+    match (a, b) {
+        (None, x) => x,
+        (x, None) => x,
+        (Some(mut sa), Some(sb)) => {
+            sa.n_contacts += sb.n_contacts;
+            sa.n_polar += sb.n_polar;
+            sa.n_hydrophobic += sb.n_hydrophobic;
+            for w in 0..BIO_ECIFP_WORDS {
+                sa.bits[w] |= sb.bits[w];
+            }
+            Some(sa)
+        }
+    }
+}
+
+#[pg_extern(immutable, parallel_safe)]
+pub fn bio_ecifp_agg_ffunc(state: Option<BioEcifpAggState>) -> BioEcifp {
+    let Some(st) = state else {
+        return pgbio_ecifp_finalize([0u64; BIO_ECIFP_WORDS], 0, 0, 0, 2);
+    };
+    pgbio_ecifp_finalize(st.bits, st.n_contacts, st.n_polar, st.n_hydrophobic, 2)
+}
+
+// Official `ECIFP` / Arpeggio Extension Catalogs, Parallel-Safe Streaming Aggregate & `ecifp.*` DSL
+pgrx::extension_sql!(
+    r#"
+CREATE TABLE IF NOT EXISTS bio_ecifp_params (
+    profile_name text PRIMARY KEY,
+    cutoff_a real NOT NULL DEFAULT 5.0,
+    bond_radius smallint NOT NULL DEFAULT 2,
+    n_bits integer NOT NULL DEFAULT 1024,
+    equiv_tanimoto_min real NOT NULL DEFAULT 0.45,
+    is_builtin boolean NOT NULL DEFAULT false
+);
+
+INSERT INTO bio_ecifp_params (profile_name, cutoff_a, bond_radius, n_bits, equiv_tanimoto_min, is_builtin)
+VALUES
+    ('arpeggio_5a_default', 5.0, 2, 1024, 0.45, true),
+    ('strict_active_site',  4.0, 2, 1024, 0.55, true)
+ON CONFLICT (profile_name) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS bio_arpeggio_interaction_rules (
+    subtype_id smallint PRIMARY KEY,
+    name text UNIQUE NOT NULL,
+    bit_mask integer NOT NULL,
+    dist_min_a real NOT NULL,
+    dist_max_a real NOT NULL,
+    angle_min_deg real NOT NULL DEFAULT 0.0,
+    is_polar boolean NOT NULL DEFAULT false,
+    is_hydrophobic boolean NOT NULL DEFAULT false,
+    notes text NOT NULL DEFAULT '',
+    is_builtin boolean NOT NULL DEFAULT false
+);
+
+INSERT INTO bio_arpeggio_interaction_rules
+    (subtype_id, name, bit_mask, dist_min_a, dist_max_a, angle_min_deg, is_polar, is_hydrophobic, notes, is_builtin)
+VALUES
+    (0,  'covalent',      1,     0.00, 1.85,   0.0, false, false, 'Covalent bond linkage', true),
+    (1,  'clash',         2,     0.00, 2.25,   0.0, false, false, 'Steric VdW overlap clash', true),
+    (2,  'vdw',           4,     2.25, 3.85,   0.0, false, true,  'Van der Waals contact', true),
+    (3,  'proximal',      8,     3.85, 5.00,   0.0, false, false, 'Proximal shell neighbor within 5 Å', true),
+    (4,  'hbond',         16,    2.20, 3.50, 120.0, true,  false, 'Canonical donor-acceptor H-bond', true),
+    (5,  'weak_hbond',    32,    2.20, 3.80, 110.0, true,  false, 'Weak C-H...O/N/S hydrogen bond', true),
+    (6,  'halogen',       64,    2.40, 3.70, 140.0, false, false, 'Sigma-hole halogen bond (Cl/Br/I/F)', true),
+    (7,  'ionic',         128,   2.20, 4.00,   0.0, true,  false, 'Electrostatic salt bridge', true),
+    (8,  'metal_complex', 256,   1.70, 2.80,   0.0, true,  false, 'Metal-ligand coordination bond', true),
+    (9,  'aromatic',      512,   3.00, 4.80,   0.0, false, true,  'Pi-pi / edge-to-face aromatic ring stack', true),
+    (10, 'hydrophobic',   1024,  2.80, 4.50,   0.0, false, true,  'Apolar C/S/halogen hydrophobic packing', true),
+    (11, 'carbonyl',      2048,  2.40, 3.60,  90.0, true,  false, 'Dipole-dipole carbonyl interaction', true),
+    (12, 'polar',         4096,  2.20, 3.90,   0.0, true,  false, 'Polar heteroatom proximity', true),
+    (13, 'weak_polar',    8192,  2.20, 3.80, 110.0, false, false, 'Weak polar dipole interaction', true),
+    (14, 'pi_cation',     16384, 3.00, 4.80,   0.0, true,  false, 'Aromatic ring to cation interaction', true)
+ON CONFLICT (subtype_id) DO NOTHING;
+
+DO $$
+BEGIN
+    PERFORM pg_catalog.pg_extension_config_dump('bio_ecifp_params', 'WHERE NOT is_builtin');
+    PERFORM pg_catalog.pg_extension_config_dump('bio_arpeggio_interaction_rules', 'WHERE NOT is_builtin');
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
+
+CREATE AGGREGATE bio_ecifp_agg(prot_env integer, lig_env integer, interaction_mask integer) (
+    SFUNC = bio_ecifp_agg_sfunc,
+    STYPE = BioEcifpAggState,
+    COMBINEFUNC = bio_ecifp_agg_combine,
+    FINALFUNC = bio_ecifp_agg_ffunc,
+    PARALLEL = SAFE
+);
+
+CREATE SCHEMA IF NOT EXISTS ecifp;
+
+CREATE OR REPLACE FUNCTION ecifp.rules()
+RETURNS SETOF bio_arpeggio_interaction_rules
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_arpeggio_interaction_rules ORDER BY subtype_id;
+$$;
+
+CREATE OR REPLACE FUNCTION ecifp.polar_mask()
+RETURNS integer
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT COALESCE(bit_or(bit_mask), 0) FROM bio_arpeggio_interaction_rules WHERE is_polar;
+$$;
+
+CREATE OR REPLACE FUNCTION ecifp.hydrophobic_mask()
+RETURNS integer
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT COALESCE(bit_or(bit_mask), 0) FROM bio_arpeggio_interaction_rules WHERE is_hydrophobic;
+$$;
+
+CREATE OR REPLACE FUNCTION ecifp.compare(a BioEcifp, b BioEcifp)
+RETURNS TABLE(shared_bits integer, union_bits integer, tanimoto real, dice real, cosine_bin real, is_equivalent_mode boolean)
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT * FROM bio_ecifp_similarity(a, b);
+$$;
+
+CREATE OR REPLACE FUNCTION ecifp.distance(a BioEcifp, b BioEcifp)
+RETURNS real
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT a <%> b;
+$$;
+"#,
+    name = "layer31_ecifp_arpeggio_catalog_and_dsl",
+    requires = [
+        BioEcifp,
+        BioEcifpAggState,
+        bio_ecifp_agg_sfunc,
+        bio_ecifp_agg_combine,
+        bio_ecifp_agg_ffunc,
+        bio_ecifp_similarity,
+        bio_ecifp_tanimoto_distance
+    ]
+);
+
+// =====================================================================
 // Layer 32: `PROSUPPORT` Plan-Time SMILES Folding, GiST Tether Helpers &
 // `Foldseek-Interface` Discontinuous 3D PPI Linearization
 // (Strom et al., Steinegger/Luck, bioRxiv 2026.08.24.746585)
@@ -29048,6 +29835,103 @@ $mgf$)
     }
 
     #[pg_test]
+    fn test_layer31_readstream_prefetch_and_benchmark() {
+        Spi::run(
+            "CREATE TABLE l31_rs_tbl AS SELECT g, repeat('ACDEFGHIKLMNPQRSTVWY', 40) AS pad FROM generate_series(1, 2000) g;",
+        )
+        .unwrap();
+
+        let (uniq_b, valid_b, mode): (i64, i64, String) = Spi::connect(|client| {
+            let row = client
+                .select(
+                    "SELECT unique_blocks, valid_blocks, prefetch_mode
+                     FROM bio_readstream_prefetch_blocks('l31_rs_tbl'::regclass, ARRAY[0, 5, 2, 5, 10, 999999]::int4[]);",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .first();
+            (
+                row.get::<i64>(1).unwrap().unwrap(),
+                row.get::<i64>(2).unwrap().unwrap(),
+                row.get::<String>(3).unwrap().unwrap(),
+            )
+        });
+        assert_eq!(uniq_b, 4);
+        assert_eq!(valid_b, 4);
+        assert_eq!(mode, "pg19_read_stream_batch_aio");
+
+        let (rs_valid, sync_valid) = Spi::get_two::<i64, i64>(
+            "SELECT (SELECT valid_blocks FROM bio_readstream_benchmark_mode('l31_rs_tbl'::regclass, ARRAY(SELECT g FROM generate_series(0, 40) g), true)),
+                    (SELECT valid_blocks FROM bio_readstream_benchmark_mode('l31_rs_tbl'::regclass, ARRAY(SELECT g FROM generate_series(0, 40) g), false));",
+        )
+        .unwrap();
+        assert_eq!(rs_valid.unwrap(), sync_valid.unwrap());
+        assert!(rs_valid.unwrap() > 0);
+    }
+
+    #[pg_test]
+    fn test_layer31_ecifp_catalog_agg_and_mode_equivalence() {
+        let (n_params, n_rules, polar_m, hydro_m): (i64, i64, i32, i32) = Spi::connect(|client| {
+            let row = client
+                .select(
+                    "SELECT (SELECT count(*) FROM bio_ecifp_params),
+                            (SELECT count(*) FROM bio_arpeggio_interaction_rules),
+                            ecifp.polar_mask(),
+                            ecifp.hydrophobic_mask();",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .first();
+            (
+                row.get::<i64>(1).unwrap().unwrap(),
+                row.get::<i64>(2).unwrap().unwrap(),
+                row.get::<i32>(3).unwrap().unwrap(),
+                row.get::<i32>(4).unwrap().unwrap(),
+            )
+        });
+        assert_eq!(n_params, 2);
+        assert_eq!(n_rules, 15);
+        assert!(polar_m > 0 && hydro_m > 0);
+
+        // Order-independent streaming aggregate + FILTER (WHERE ...) + inline size
+        let (dist_order, col_bytes, hbond_mask) = Spi::get_three::<f32, i32, i32>(
+            "WITH contacts AS (
+                SELECT 1 AS ord, 101 AS pe, 501 AS le, bio_classify_arpeggio_contact(2.85, 'O', 'N', 0, 0, false, false, 162) AS m
+                UNION ALL
+                SELECT 2, 102, 502, bio_classify_arpeggio_contact(3.60, 'C', 'C', 0, 0, true, true, 180)
+                UNION ALL
+                SELECT 3, 103, 503, bio_classify_arpeggio_contact(2.35, 'ZN', 'N', 2.0, -0.5, false, false, 180)
+            ),
+            fa AS (SELECT bio_ecifp_agg(pe, le, m) AS fp FROM (SELECT * FROM contacts ORDER BY ord ASC) a),
+            fd AS (SELECT bio_ecifp_agg(pe, le, m) AS fp FROM (SELECT * FROM contacts ORDER BY ord DESC) d)
+            SELECT ecifp.distance(fa.fp, fd.fp),
+                   pg_column_size(fa.fp),
+                   (SELECT m FROM contacts WHERE ord = 1)
+            FROM fa, fd;",
+        )
+        .unwrap();
+        assert!(dist_order.unwrap().abs() < 1e-6, "bio_ecifp_agg must be row-order invariant");
+        assert!(col_bytes.unwrap() < 512, "BioEcifp must stay inline (<512 B, zero TOAST)");
+        assert!((hbond_mask.unwrap() & 16) != 0, "2.85 Å O...N 162° must classify as hbond");
+
+        // Binding-mode equivalence: identical contacts across distinct scaffolds vs disjoint pocket
+        let (tan_same, tan_diff, is_eq_same) = Spi::get_three::<f32, f32, bool>(
+            "WITH a AS (SELECT bio_ecifp_encode_contacts(ARRAY[101,102,103], ARRAY[501,502,503], ARRAY[16,1024,512], 2::smallint) AS fp),
+                  b AS (SELECT bio_ecifp_encode_contacts(ARRAY[101,102,104], ARRAY[501,502,509], ARRAY[16,1024,128], 2::smallint) AS fp),
+                  c AS (SELECT bio_ecifp_encode_contacts(ARRAY[999,998,997], ARRAY[888,887,886], ARRAY[256,64,2048], 2::smallint) AS fp)
+             SELECT (SELECT tanimoto FROM ecifp.compare(a.fp, b.fp)),
+                    (SELECT tanimoto FROM ecifp.compare(a.fp, c.fp)),
+                    (SELECT is_equivalent_mode FROM ecifp.compare(a.fp, b.fp))
+             FROM a, b, c;",
+        )
+        .unwrap();
+        assert!(tan_same.unwrap() > 0.45 && is_eq_same.unwrap());
+        assert!(tan_diff.unwrap() < 0.25);
+    }
+
+    #[pg_test]
     fn test_layer32_prosupport_folds_const_smiles_and_parity() {
         // Confirm prosupport is registered in pg_proc
         let has_support = Spi::get_one::<bool>(
@@ -29157,6 +30041,7 @@ $mgf$)
         assert!(agg_dist.abs() < 1e-6, "scrambled rows aggregate must equal linearized form exactly");
         assert!(diff_dist > 0.2, "unrelated interface must have larger distance");
     }
+
 }
 
 #[cfg(test)]
